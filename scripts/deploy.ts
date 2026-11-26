@@ -336,31 +336,38 @@ function gitOutput(cwd: string, args: string[]): string | undefined {
   return result.error || result.status !== 0 ? undefined : result.stdout;
 }
 
-// Paths that never make the tree dirty: the engine submodule (bootstrap patches it), agent spec notes and deploy state.
+// Paths that never make the tree dirty: the engine submodule (bootstrap patches it) and deploy state.
 function ignoredForDirty(path: string): boolean {
-  const name = path.split("/").pop()!;
-  return path === "vendor/open-connector" || path === "splitmind.local.json" || /^\.spec-.*\.md$/.test(name);
+  return path === "vendor/open-connector" || path === "splitmind.local.json";
 }
 
-/** Paths with uncommitted changes in the SplitMind repo, or undefined when git can't say (no git, not a repo). */
-export function dirtyPaths(repoRoot: string): string[] | undefined {
+/** What git says about the SplitMind tree. Read once per deploy (`readGitState`) and passed along. */
+export type GitState =
+  | { kind: "unreadable" } // no git, not a repository, or no commits yet
+  | { kind: "readable"; head: string; dirtyPaths: string[] };
+
+/** One `git rev-parse` and one `git status`; never throws. */
+export function readGitState(repoRoot: string): GitState {
+  const head = gitOutput(repoRoot, ["rev-parse", "HEAD"])?.trim();
   const out = gitOutput(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-  if (out === undefined) return undefined;
+  if (!head || out === undefined) return { kind: "unreadable" };
   const entries = out.split("\0").filter(Boolean);
-  const paths: string[] = [];
+  const dirtyPaths: string[] = [];
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
-    paths.push(entry.slice(3));
-    // A rename or copy is followed by its source path as a separate entry.
-    if (entry[0] === "R" || entry[0] === "C") i++;
+    const path = entry.slice(3);
+    // Agent spec notes never count while untracked; a tracked or staged one is a real change.
+    const untracked = entry.startsWith("??");
+    const specNote = untracked && /^\.spec-.*\.md$/.test(path.split("/").pop()!);
+    if (!specNote && !ignoredForDirty(path)) dirtyPaths.push(path);
+    // A rename or copy (staged in X or in the work tree in Y) is followed by its source path as a separate entry.
+    if (/[RC]/.test(entry.slice(0, 2))) i++;
   }
-  return paths.filter((path) => !ignoredForDirty(path));
+  return { kind: "readable", head, dirtyPaths };
 }
 
 /** What is being built, for <origin>/version.json. Synchronous and never throws. */
-export function buildVersionInfo(repoRoot: string, now: Date = new Date()): VersionInfo {
-  const head = gitOutput(repoRoot, ["rev-parse", "HEAD"])?.trim();
-  const dirty = dirtyPaths(repoRoot);
+export function buildVersionInfo(repoRoot: string, now: Date = new Date(), gitState: GitState = readGitState(repoRoot)): VersionInfo {
   const pin = gitOutput(repoRoot, ["ls-tree", "HEAD", "vendor/open-connector"])?.match(/^160000 commit ([0-9a-f]{40})\t/)?.[1];
   const manifest = readJson<{ version?: string }>(join(repoRoot, "vendor/open-connector/package.json"));
   const patchDir = join(repoRoot, "patches");
@@ -390,7 +397,10 @@ export function buildVersionInfo(repoRoot: string, now: Date = new Date()): Vers
     if (headerVersion) break;
   }
   return {
-    splitmind: head && dirty ? { commit: head, dirty: dirty.length > 0 } : { commit: head ?? "unknown", dirty: true },
+    splitmind:
+      gitState.kind === "readable"
+        ? { commit: gitState.head, dirty: gitState.dirtyPaths.length > 0 }
+        : { commit: "unknown", dirty: true },
     openconnector: { version: headerVersion ?? manifest?.version ?? "unknown", commit: pin ?? "unknown" },
     patches,
     builtAt: now.toISOString(),
@@ -405,13 +415,14 @@ export function writeVersionFile(repoRoot: string, webDist: string, info: Versio
 }
 
 /** The refusal message for a dirty tree, naming the first few paths. */
-export function dirtyTreeMessage(paths: string[] | undefined): string {
-  const shown = paths ? paths.slice(0, 5).join(", ") + (paths.length > 5 ? ` and ${paths.length - 5} more` : "") : "";
-  const what = paths ? `uncommitted changes in the SplitMind tree (${shown})` : "cannot read the SplitMind git state (is this a git checkout?)";
-  return `${what}; commit or stash them, or pass --allow-dirty`;
+export function dirtyTreeMessage(state: GitState): string {
+  if (state.kind === "unreadable") return "not a git repository, or it has no commits yet; commit or stash them, or pass --allow-dirty";
+  const paths = state.dirtyPaths;
+  const shown = paths.slice(0, 5).join(", ") + (paths.length > 5 ? ` and ${paths.length - 5} more` : "");
+  return `uncommitted changes in the SplitMind tree (${shown}); commit or stash them, or pass --allow-dirty`;
 }
 
-function build(template: string): void {
+function build(template: string, version: VersionInfo): void {
   console.log("==> Building (catalog, Web Console, trimmed catalog assets)");
   run("npm", ["run", "generate:catalog"], engine);
   run("npm", ["run", "build:web"], engine);
@@ -419,7 +430,7 @@ function build(template: string): void {
   installSetupPage(root, join(engine, "dist/web"));
   installPrivacyPage(root, join(engine, "dist/web"));
   installSecurityHeaders(root, join(engine, "dist/web"));
-  writeVersionFile(root, join(engine, "dist/web"));
+  writeVersionFile(root, join(engine, "dist/web"), version);
 }
 
 const headersBegin = "# --- SplitMind security headers (web/_headers) ---";
@@ -591,7 +602,7 @@ async function main(): Promise<number> {
         origin: values.origin ?? `https://${workerName}.example.workers.dev`,
       }),
     );
-    build(template);
+    build(template, buildVersionInfo(root));
     deploy(["--dry-run", "--outdir", join(engine, ".wrangler/splitmind-dry-run")]);
     console.log("==> Dry run complete; nothing was uploaded.");
     return 0;
@@ -607,8 +618,10 @@ async function main(): Promise<number> {
   }
 
   // Before any wrangler call, so a refused deploy touches nothing.
-  if (!values["allow-dirty"] && buildVersionInfo(root).splitmind.dirty) {
-    console.error(`deploy: ${dirtyTreeMessage(dirtyPaths(root))}`);
+  const gitState = readGitState(root);
+  const version = buildVersionInfo(root, new Date(), gitState);
+  if (!values["allow-dirty"] && version.splitmind.dirty) {
+    console.error(`deploy: ${dirtyTreeMessage(gitState)}`);
     return 1;
   }
 
@@ -636,7 +649,7 @@ async function main(): Promise<number> {
     interactive: true,
   });
 
-  build(template);
+  build(template, version);
   const record = deploy();
 
   if (!state.origin) {
