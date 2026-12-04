@@ -12,7 +12,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { allowlistedProviders, blockedActions } from "./deploy.ts";
+import { allowlistedProviders, blockedActions, tokenCharsProblem } from "./deploy.ts";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -407,6 +407,12 @@ async function main(): Promise<number> {
     adminToken = cleanPastedSecret(await promptHidden("Admin token (input hidden): "));
   }
 
+  const problem = tokenCharsProblem(adminToken);
+  if (problem) {
+    console.error(`verify: the admin token is not usable (${problem.replace("must be ", "")}); not sending it anywhere`);
+    return 2;
+  }
+
   console.log(`Verifying ${origin}`);
   const checks = await verify(origin, adminToken);
   for (const { name, ok, detail } of checks) {
@@ -421,7 +427,9 @@ if (import.meta.main) {
   try {
     process.exitCode = await main();
   } catch (error) {
-    console.error(`verify: ${(error as Error).message}`);
+    const token = process.env.SPLITMIND_ADMIN_TOKEN?.trim();
+    const message = (error as Error).message;
+    console.error(`verify: ${token ? message.split(token).join("[redacted]") : message}`);
     process.exitCode = 1;
   }
 }

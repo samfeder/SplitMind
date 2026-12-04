@@ -74,13 +74,14 @@ flowchart LR
 You need Node.js 22.18+, git, a Cloudflare account and a password manager.
 
 ```bash
-git clone --recurse-submodules https://github.com/samfeder/SplitMind.git
+git clone https://github.com/samfeder/SplitMind.git
 cd SplitMind
-scripts/bootstrap.sh                                  # pinned OpenConnector + patches + dependencies
-(cd vendor/open-connector && npx wrangler login)      # authorize wrangler in the browser
-npm run deploy                                        # patches, resources, migrations, build, deploy, secrets
-npm run verify                                        # health, OAuth discovery, policy and guardrails
+npm run deploy                                        # bootstrap, log in, resources, migrations, build, deploy, secrets, verify
 ```
+
+The first run bootstraps the checkout (pinned OpenConnector, patches, dependencies) and opens a browser to log in to
+Cloudflare. It prints the admin token once and then runs the verification checks; re-check any time with
+`npm run verify`.
 
 Then:
 
