@@ -4,7 +4,7 @@ Upstream issue: not filed yet. Notion connections carry their workspace id so du
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sam Feder <noreply@splitmind.invalid>
 Date: Fri, 4 Dec 2026 09:23:17 -0300
-Subject: [PATCH 1/3] 0034 tests: Notion workspace identity (#177)
+Subject: [PATCH 1/4] 0034 tests: Notion workspace identity (#177)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
@@ -338,7 +338,7 @@ index 20170a544..f033e7c80 100644
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sam Feder <noreply@splitmind.invalid>
 Date: Fri, 4 Dec 2026 09:39:12 -0300
-Subject: [PATCH 2/3] 0034: Notion connections carry their workspace id (#177)
+Subject: [PATCH 2/4] 0034: Notion connections carry their workspace id (#177)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
@@ -481,7 +481,7 @@ index 767615694..a61940453 100644
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sam Feder <noreply@splitmind.invalid>
 Date: Fri, 4 Dec 2026 10:14:12 -0300
-Subject: [PATCH 3/3] 0034: format the Notion profile spread
+Subject: [PATCH 3/4] 0034: format the Notion profile spread
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
@@ -504,6 +504,35 @@ index 4e39a38ec..94b6ff3c1 100644
          ...(workspaceId ? { workspaceId } : {}),
        },
        metadata: live.metadata,
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 10:44:46 -0300
+Subject: [PATCH 4/4] 0034 tests: type the fetcher mock (TS2493 in npm run
+ typecheck)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/providers/notion/executors.test.ts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/providers/notion/executors.test.ts b/src/providers/notion/executors.test.ts
+index 75166d938..6055e2b6a 100644
+--- a/src/providers/notion/executors.test.ts
++++ b/src/providers/notion/executors.test.ts
+@@ -473,7 +473,7 @@ describe("notion apiKey credential validation (#177)", () => {
+   });
+ 
+   it("returns the bot's workspace_id as workspaceId, with accountId still the bot id", async () => {
+-    const fetcher = vi.fn(async () => jsonResponse(bot(WORKSPACE)));
++    const fetcher = vi.fn(async (_input: RequestInfo | URL) => jsonResponse(bot(WORKSPACE)));
+     const result = await credentialValidators.apiKey!({ apiKey: "secret_pasted", values: {} } as never, { fetcher });
+     expect(result).toMatchObject({ profile: { accountId: BOT, displayName: "Skardi", workspaceId: WORKSPACE } });
+     expect(String(fetcher.mock.calls[0]![0])).toBe("https://api.notion.com/v1/users/me");
 -- 
 2.34.1
 
