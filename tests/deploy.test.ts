@@ -2,9 +2,16 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { bootstrapCommand, dirtyTreeMessage, isInteractive, staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
+import {
+  bootstrapCommand,
+  dirtyTreeMessage,
+  isInteractive,
+  secretProblem,
+  staleDependencies,
+  staleDependenciesMessage,
+} from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
 // Runs the real scripts/deploy.ts in a throwaway checkout. Cloudflare is replaced by a stand-in `wrangler` that
@@ -1762,7 +1769,8 @@ const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
 // and the verify step at the end of a deploy answer at once instead of hitting a made-up workers.dev host.
 // Env: FAKE_VERIFY_LOG=<file> appends one JSON line per request ({ method, path, auth }, auth being the sha256 of the
 // Authorization header or "" when there is none, so the log never holds a token); FAKE_VERIFY_FAIL=no-csp drops the
-// setup page's Content-Security-Policy, which fails exactly one verify check; FAKE_HEALTH_DOWN=1 answers /health 503.
+// setup page's Content-Security-Policy, which fails exactly one verify check; FAKE_HEALTH_DOWN=1 answers /health 503;
+// FAKE_VERIFY_THROW=1 makes any request with an Authorization header throw, with that header in the message.
 const FAKE_WORKER_STUB = `import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 const OFFERED = ["cloudflare_dns", "cloudflare_worker", "gmail", "mail_watch", "netlify", "notion", "slack"];
@@ -1778,6 +1786,8 @@ globalThis.fetch = async (input, init = {}) => {
     const hashed = auth ? createHash("sha256").update(auth).digest("hex") : "";
     appendFileSync(process.env.FAKE_VERIFY_LOG, JSON.stringify({ method, path: url.pathname, auth: hashed }) + "\\n");
   }
+  // FAKE_VERIFY_THROW=1: a request that carries a credential fails the way fetch does, with the header in the message.
+  if (process.env.FAKE_VERIFY_THROW === "1" && auth) throw new TypeError("fetch failed while sending " + auth);
   const key = method + " " + url.pathname;
   if (key === "GET /health") {
     return process.env.FAKE_HEALTH_DOWN === "1" ? reply(503, "unavailable") : reply(200, '{"ok":true}\\n');
@@ -2810,6 +2820,299 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
       expect(steps).toMatch(/bootstrap/i);
       expect(steps).toMatch(/login/i);
       expect(steps).toMatch(/verify/i);
+    });
+  });
+
+  // Review round 2 of #64 part 2.
+  describe("review round 2", () => {
+    const ADMIN_NAME = "OOMOL_CONNECT_ADMIN_TOKEN";
+    // An otherwise valid admin token with a line break inside it (a trailing one would be trimmed).
+    const brokenToken = `${adminToken.slice(0, 20)}\n${adminToken.slice(20)}`;
+    const pieces = [adminToken.slice(0, 20), adminToken.slice(20)];
+
+    function expectNoToken(...outputs: string[]): void {
+      for (const output of outputs) {
+        expect(output).not.toContain(adminToken);
+        expect(output).not.toContain(brokenToken);
+        for (const piece of pieces) expect(output).not.toContain(piece);
+      }
+    }
+
+    describe("R1: a token verify cannot send as a header never reaches the output", () => {
+      it("secretProblem rejects control characters, spaces and non-ASCII, says why, and never repeats the value", () => {
+        const base = "A".repeat(40);
+        for (const bad of [`${base}\n${base}`, `${base}\r${base}`, `${base}\0${base}`, `${base}\t${base}`, `${base} ${base}`, `${base}é${base}`]) {
+          const problem = secretProblem(ADMIN_NAME, bad);
+          expect(problem, JSON.stringify(bad)).toBe("must be printable ASCII with no spaces or control characters");
+          expect(problem).not.toContain(base);
+        }
+        expect(secretProblem(ADMIN_NAME, adminToken)).toBeUndefined();
+        expect(secretProblem(ADMIN_NAME, "A".repeat(40))).toBeUndefined();
+        // The short-value rule is unchanged.
+        expect(secretProblem(ADMIN_NAME, "short")).toContain("at least 32 characters");
+      });
+
+      it("secrets missing and SPLITMIND_ADMIN_TOKEN holds a newline: exit non-zero, nothing stored or put, the token is never printed", () => {
+        const result = run({ SPLITMIND_ADMIN_TOKEN: brokenToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("SPLITMIND_ADMIN_TOKEN");
+        expect(result.stderr).toContain("printable ASCII");
+        expect(calls().some((call) => call.startsWith("secret put"))).toBe(false);
+        expect(readAccount().secretValues).toEqual({});
+        expect(verifyRequests()).toEqual([]);
+        expectNoToken(result.stdout, result.stderr);
+        expect(result.stderr).not.toContain(encryptionKey);
+      });
+
+      it("secrets already set and SPLITMIND_ADMIN_TOKEN holds a newline: deployed, not verified, exit 1, token never printed", () => {
+        seedSecrets();
+
+        const result = run({ SPLITMIND_ADMIN_TOKEN: brokenToken });
+
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("deploy: SPLITMIND_ADMIN_TOKEN is not usable for verify (");
+        expect(result.stderr).toContain("); deployed, but not verified");
+        expect(result.stderr).toContain("printable ASCII");
+        expect(verifyRequests()).toEqual([]);
+        expect(result.stdout).not.toContain("==> Deployed. Open");
+        expectNoToken(result.stdout, result.stderr);
+      });
+
+      it("a control character other than a newline (CR, tab) is refused the same way", () => {
+        seedSecrets();
+        for (const control of ["\r", "\t"]) {
+          const token = `${adminToken.slice(0, 20)}${control}${adminToken.slice(20)}`;
+
+          const result = run({ SPLITMIND_ADMIN_TOKEN: token });
+
+          expect(result.status, JSON.stringify(control)).toBe(1);
+          expect(result.stderr).toContain("is not usable for verify");
+          expect(verifyRequests()).toEqual([]);
+          expectNoToken(result.stdout, result.stderr);
+        }
+      });
+
+      it("verify throwing (fetch failed with the token in its message): redacted, pinned message, exit 1, the deploy stays in place", () => {
+        const result = run({ ...INTERACTIVE, FAKE_VERIFY_THROW: "1" });
+
+        expect(result.status).toBe(1);
+        const token = storedAdminToken();
+        expect(result.stderr).toContain("deploy: deployed, but verify could not run: ");
+        expect(result.stderr).toContain("fetch failed while sending Bearer [redacted]");
+        expect(result.stderr).toContain(". The deploy and its secrets are in place; run npm run verify.");
+        expect(count(result.stdout, token)).toBe(1);
+        expect(result.stderr).not.toContain(token);
+        expect(result.stdout).not.toContain("==> Deployed. Open");
+        expect(Object.keys(readAccount().secretValues)).toHaveLength(2);
+      });
+
+      it("the same redaction holds for an environment token", () => {
+        const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey, FAKE_VERIFY_THROW: "1" });
+
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("deployed, but verify could not run: ");
+        expect(result.stderr).toContain("Bearer [redacted]");
+        expectNoToken(result.stdout, result.stderr);
+      });
+    });
+
+    describe("R2: the admin token goes only to an https origin", () => {
+      function saveOrigin(origin: string): void {
+        writeFileSync(
+          join(checkout, "splitmind.local.json"),
+          JSON.stringify({
+            workerName: "splitmind",
+            d1: { name: "splitmind-db", id: "d1-id-0" },
+            kv: {
+              transit: { title: "splitmind-transit-files", id: "kv-id-0" },
+              oauth: { title: "splitmind-oauth", id: "kv-id-1" },
+            },
+            origin,
+          }),
+        );
+      }
+
+      it("a saved http:// origin with a generated token: verify is skipped with a note, exit 0, the token is not sent", () => {
+        saveOrigin("http://splitmind.fake.example");
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+        expect(result.stderr).toContain("deploy: not running verify against a non-https origin");
+        expect(result.stdout).not.toContain("==> Verify");
+        expect(verifyRequests()).toEqual([]);
+        expect(requests().every((request) => request.auth === "")).toBe(true);
+        expect(count(result.stdout, storedAdminToken())).toBe(1);
+      });
+
+      it("a saved http:// origin with an environment token: skipped the same way, and the token is never printed", () => {
+        saveOrigin("http://splitmind.fake.example");
+
+        const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stderr).toContain("deploy: not running verify against a non-https origin");
+        expect(verifyRequests()).toEqual([]);
+        expect(requests().every((request) => request.auth === "")).toBe(true);
+        expectNoToken(result.stdout, result.stderr);
+      });
+
+      it("an https origin still verifies (control)", () => {
+        saveOrigin("https://splitmind.fake.example");
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain("==> Verify");
+        expect(result.stderr).not.toContain("non-https");
+      });
+    });
+
+    describe("R3: the bootstrap child's environment", () => {
+      // Wraps the standard fake bootstrap: records what the child saw, then runs it.
+      function recordingBootstrap(): NodeJS.ProcessEnv {
+        const inner = bootstrapEnv();
+        const wrapper = join(dir, "recording-bootstrap.sh");
+        const envLog = join(dir, "bootstrap-env.log");
+        writeFileSync(
+          wrapper,
+          [
+            "#!/bin/sh",
+            'echo "pathhead=${PATH%%:*}" >> "$FAKE_ENV_LOG"',
+            'if [ -n "${SPLITMIND_ADMIN_TOKEN+x}" ]; then echo "SPLITMIND_ADMIN_TOKEN=set" >> "$FAKE_ENV_LOG"; else echo "SPLITMIND_ADMIN_TOKEN=unset" >> "$FAKE_ENV_LOG"; fi',
+            'if [ -n "${SPLITMIND_ENCRYPTION_KEY+x}" ]; then echo "SPLITMIND_ENCRYPTION_KEY=set" >> "$FAKE_ENV_LOG"; else echo "SPLITMIND_ENCRYPTION_KEY=unset" >> "$FAKE_ENV_LOG"; fi',
+            'if [ -n "${CLOUDFLARE_API_TOKEN+x}" ]; then echo "CLOUDFLARE_API_TOKEN=set" >> "$FAKE_ENV_LOG"; else echo "CLOUDFLARE_API_TOKEN=unset" >> "$FAKE_ENV_LOG"; fi',
+            'exec "$FAKE_INNER_BOOTSTRAP"',
+            "",
+          ].join("\n"),
+        );
+        chmodSync(wrapper, 0o755);
+        return { ...inner, SPLITMIND_BOOTSTRAP: wrapper, FAKE_INNER_BOOTSTRAP: inner.SPLITMIND_BOOTSTRAP, FAKE_ENV_LOG: envLog };
+      }
+
+      const seen = () => {
+        const log = join(dir, "bootstrap-env.log");
+        return existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
+      };
+
+      it("PATH starts with the directory of the node running deploy, even when another node is first on the caller's PATH", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+        const decoy = join(dir, "decoy-bin");
+        mkdirSync(decoy);
+
+        const result = run({ ...INTERACTIVE, ...recordingBootstrap(), PATH: `${decoy}:${process.env.PATH}` });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(seen()).toContain(`pathhead=${dirname(process.execPath)}`);
+        expect(bootstrapRuns()).toHaveLength(1);
+      });
+
+      it("the admin token, the encryption key and the Cloudflare API token are not passed down, while deploy itself still uses them", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+
+        const result = run({
+          ...recordingBootstrap(),
+          SPLITMIND_ADMIN_TOKEN: adminToken,
+          SPLITMIND_ENCRYPTION_KEY: encryptionKey,
+          CLOUDFLARE_API_TOKEN: "fake-cloudflare-api-token-for-the-test",
+        });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(seen()).toEqual(
+          expect.arrayContaining(["SPLITMIND_ADMIN_TOKEN=unset", "SPLITMIND_ENCRYPTION_KEY=unset", "CLOUDFLARE_API_TOKEN=unset"]),
+        );
+        // Deploy's own environment is untouched: it still put both secrets from the environment and verified with them.
+        expect(readAccount().secretValues[ADMIN_NAME]).toBeDefined();
+        expect(calls().filter((call) => call.startsWith("secret put"))).toHaveLength(2);
+        expect(result.stdout).toContain("==> Verify");
+      });
+
+      it("other variables still reach bootstrap (the fake's own FAKE_* settings work)", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+
+        const result = run({ ...INTERACTIVE, ...recordingBootstrap() });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(existsSync(join(engine, "node_modules"))).toBe(true);
+      });
+    });
+
+    describe("R4: a rejected API token is not a reason to open a browser", () => {
+      const API = { CLOUDFLARE_API_TOKEN: "fake-cloudflare-api-token-for-the-test" };
+      const REJECTED =
+        "deploy: Cloudflare rejected CLOUDFLARE_API_TOKEN (wrangler whoami failed); check the token and its permissions.";
+      const HINT = "    (wrangler whoami failed; if you are logged in, the cause is in wrangler's output above)";
+
+      it("(a) CLOUDFLARE_API_TOKEN set and whoami --json failing, interactive: no login call, the rejected message, exit 1", () => {
+        const result = run({ ...INTERACTIVE, ...API, FAKE_LOGGED_OUT: "1" });
+
+        expect(result.status).toBe(1);
+        expect(calls()).toEqual(["whoami --json"]);
+        expect(result.stderr).toContain(REJECTED);
+        expect(result.stdout).not.toContain("opening a browser");
+        expect(result.stderr).not.toContain(API.CLOUDFLARE_API_TOKEN);
+        expect(result.stdout).not.toContain(API.CLOUDFLARE_API_TOKEN);
+      });
+
+      it("(a) the same when not interactive (the CI case)", () => {
+        const result = run({ ...API, FAKE_LOGGED_OUT: "1" });
+
+        expect(result.status).toBe(1);
+        expect(calls()).toEqual(["whoami --json"]);
+        expect(result.stderr).toContain("Cloudflare rejected CLOUDFLARE_API_TOKEN");
+        expect(result.stderr).not.toContain("not logged in to Cloudflare");
+      });
+
+      it("(a) with the API token set and whoami working, nothing changes (control)", () => {
+        const result = run({ ...INTERACTIVE, ...API });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(calls().filter((call) => call.startsWith("whoami"))).toEqual(["whoami --json"]);
+      });
+
+      it("(b) without an API token, after a failed whoami (not interactive), stdout says the cause is in wrangler's output", () => {
+        const result = run({ FAKE_LOGGED_OUT: "1" });
+
+        expect(result.status).toBe(1);
+        expect(result.stdout).toContain(HINT);
+        // The pinned message stays.
+        expect(result.stderr).toContain("deploy: not logged in to Cloudflare. Run (cd vendor/open-connector && npx wrangler login)");
+      });
+
+      it("(b) the same line follows the failed whoami before the browser opens (interactive)", () => {
+        const result = run({ ...INTERACTIVE, FAKE_LOGGED_OUT: "1" });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toContain(HINT);
+        expect(result.stdout).toContain("    Not logged in to Cloudflare: opening a browser to log in (wrangler login)");
+        expect(result.stdout.indexOf(HINT)).toBeLessThan(result.stdout.indexOf("opening a browser"));
+      });
+
+      it("(b) a successful whoami prints no such line", () => {
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).not.toContain("wrangler whoami failed");
+      });
+    });
+
+    describe("R5: docs and header", () => {
+      it("CONTRIBUTING.md no longer tells a new contributor to clone with --recurse-submodules and bootstrap first", () => {
+        const text = readFileSync(join(repo, "CONTRIBUTING.md"), "utf8");
+
+        expect(text).not.toContain("--recurse-submodules");
+        expect(text).toContain("npm run deploy");
+      });
+
+      it("deploy.ts's header comment stays within 120 columns and no longer says secrets only ever go to wrangler", () => {
+        const header = readFileSync(join(repo, "scripts/deploy.ts"), "utf8").split("\nimport ")[0]!;
+
+        for (const line of header.split("\n")) expect(line.length, line).toBeLessThanOrEqual(120);
+        expect(header).not.toMatch(/go to wrangler on stdin only/);
+        expect(header.replace(/\s*\n\/\/\s*/g, " ")).toMatch(/admin token[^.]*(verify|origin)|(verify|origin)[^.]*admin token/i);
+      });
     });
   });
 });
