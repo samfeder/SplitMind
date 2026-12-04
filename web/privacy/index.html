@@ -27,7 +27,7 @@
   <body>
     <main>
       <h1>SplitMind privacy policy</h1>
-      <p class="muted">Applies to this SplitMind deployment. Last updated 2026-10-25.</p>
+      <p class="muted">Applies to this SplitMind deployment. Last updated 2026-12-04.</p>
 
       <h2>What this is</h2>
       <p>
@@ -61,11 +61,19 @@
           entries are kept.
         </li>
         <li>
+          <strong>Platform logs:</strong> Cloudflare's Workers Logs record this deployment's requests and its own
+          warnings and errors. How long Cloudflare keeps them depends on the operator's
+          Cloudflare plan. SplitMind does not send logs anywhere else.
+        </li>
+        <li>
           <strong>Temporary files:</strong> a downloaded attachment is held for at most one hour, so Claude can fetch
           it, and is then deleted.
         </li>
       </ul>
-      <p>All of it is stored in the operator's own Cloudflare account. Nothing is stored anywhere else.</p>
+      <p>
+        All of it is stored in the operator's own Cloudflare account. Nothing is stored anywhere else. More detail is in
+        the <a href="https://github.com/samfeder/SplitMind/blob/main/docs/security.md">security page</a>.
+      </p>
 
       <h2>Who it is shared with</h2>
       <p>

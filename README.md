@@ -92,7 +92,8 @@ Then:
 3. Ask Claude to "list my connections", then name the account in each request.
 
 More: [Cloudflare setup and Free vs. Paid](docs/setup/cloudflare.md) ·
-[guardrails and run logs](docs/guardrails.md) · [adding a provider](docs/adding-a-provider.md) ·
+[guardrails and run logs](docs/guardrails.md) · [security, threat model and runbooks](docs/security.md) ·
+[adding a provider](docs/adding-a-provider.md) ·
 [decisions](docs/adr/).
 
 ## Contributing and security
