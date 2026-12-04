@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { dirtyTreeMessage, isInteractive, staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
+import { bootstrapCommand, dirtyTreeMessage, isInteractive, staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
 // Runs the real scripts/deploy.ts in a throwaway checkout. Cloudflare is replaced by a stand-in `wrangler` that
@@ -26,7 +26,23 @@ if (process.env.FAKE_PROBE_FILE) {
 const save = () => fs.writeFileSync(file, JSON.stringify(state));
 const key = args.slice(0, 3).join(" ");
 if (args[0] === "whoami") {
-  console.log("You are logged in.");
+  // FAKE_LOGGED_OUT=1: not authenticated until a login call has succeeded (FAKE_LOGIN_FAILS=1 makes login do nothing).
+  const loggedOut = process.env.FAKE_LOGGED_OUT === "1" && !state.loggedIn;
+  if (args[1] === "--json") {
+    // wrangler 4.150: the JSON form exits non-zero when not authenticated.
+    if (loggedOut) {
+      save();
+      console.error("not authenticated");
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ loggedIn: true, authType: "OAuth Token", email: "fake@example.invalid", accounts: [] }));
+  } else {
+    // The plain form exits 0 either way and only prints a message, so it cannot tell a script anything.
+    console.log(loggedOut ? "You are not authenticated. Please run wrangler login." : "You are logged in.");
+  }
+} else if (args[0] === "login") {
+  if (process.env.FAKE_LOGIN_FAILS !== "1") state.loggedIn = true;
+  console.log("Successfully logged in.");
 } else if (key === "d1 list --json") {
   console.log(JSON.stringify(state.d1));
 } else if (args[0] === "d1" && args[1] === "create") {
@@ -107,6 +123,8 @@ interface FakeAccount {
   putEnv?: { call: string; sanitize: string | null }[];
   // The stdin of each put that FAKE_ECHO_STDIN_ON_PUT made fail.
   echoed?: string[];
+  // Set by a `login` call (unless FAKE_LOGIN_FAILS=1); read by `whoami --json` when FAKE_LOGGED_OUT=1.
+  loggedIn?: boolean;
 }
 
 let dir: string;
@@ -130,6 +148,7 @@ beforeEach(() => {
   for (const file of [
     "scripts/deploy.ts",
     "scripts/catalog-assets.ts",
+    "scripts/verify-deployment.ts",
     "wrangler.template.jsonc",
     "web/setup/index.html",
     "web/setup/setup.js",
@@ -200,6 +219,41 @@ function deployAsIs(env: NodeJS.ProcessEnv, ...args: string[]) {
 
 function deploy(...args: string[]) {
   return deployWith({}, ...args);
+}
+
+// A stand-in for scripts/bootstrap.sh (#64 part 2), reached through SPLITMIND_BOOTSTRAP. It appends one line per run
+// to bootstrap-runs.log (its argument count and how many wrangler calls had been made by then), prints on both
+// streams, and either installs (makes the engine's node_modules) or, per env: FAKE_BOOTSTRAP_EXIT=<n> exits n without
+// installing, FAKE_BOOTSTRAP_NO_INSTALL=1 exits 0 without installing. Plain sh, so it runs the same whether deploy
+// executes it directly or through bash.
+function bootstrapEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const script = join(dir, "fake-bootstrap.sh");
+  writeFileSync(
+    script,
+    [
+      "#!/bin/sh",
+      `calls=$("$FAKE_NODE" -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.env.FAKE_CF_STATE,"utf8")).calls.length))')`,
+      'echo "argc=$# wranglerCalls=$calls" >> "$FAKE_BOOTSTRAP_LOG"',
+      'echo "fake bootstrap stdout line"',
+      'echo "fake bootstrap stderr line" >&2',
+      'if [ -n "$FAKE_BOOTSTRAP_EXIT" ] && [ "$FAKE_BOOTSTRAP_EXIT" != "0" ]; then exit "$FAKE_BOOTSTRAP_EXIT"; fi',
+      'if [ -z "$FAKE_BOOTSTRAP_NO_INSTALL" ]; then mkdir -p "$FAKE_ENGINE/node_modules"; fi',
+      "",
+    ].join("\n"),
+  );
+  chmodSync(script, 0o755);
+  return {
+    SPLITMIND_BOOTSTRAP: script,
+    FAKE_NODE: process.execPath,
+    FAKE_ENGINE: engine,
+    FAKE_BOOTSTRAP_LOG: join(dir, "bootstrap-runs.log"),
+    ...extra,
+  };
+}
+
+function bootstrapRuns(): string[] {
+  const log = join(dir, "bootstrap-runs.log");
+  return existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [];
 }
 
 // Built at runtime so secret scanners don't flag test fixtures.
@@ -546,7 +600,8 @@ describe("scripts/deploy.ts", { timeout: 30_000 }, () => {
     it("an engine with no node_modules: exit 1 with the existing message and no wrangler call", () => {
       rmSync(join(engine, "node_modules"), { recursive: true });
 
-      const result = deploy();
+      // Deploy now runs bootstrap itself (#64 part 2); one that finishes without installing leaves the old message.
+      const result = deployWith(bootstrapEnv({ FAKE_BOOTSTRAP_NO_INSTALL: "1" }));
 
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("vendor/open-connector has no node_modules; run scripts/bootstrap.sh first");
@@ -665,7 +720,7 @@ describe("scripts/deploy.ts", { timeout: 30_000 }, () => {
         const result = deploy();
 
         expect(result.stderr).not.toContain("dependencies are out of date");
-        expect(readAccount().calls).toContain("whoami");
+        expect(readAccount().calls).toContain("whoami --json");
       });
     });
 
@@ -707,7 +762,7 @@ describe("scripts/deploy.ts", { timeout: 30_000 }, () => {
       expect(middle.stdout).not.toContain("==> Building");
 
       rmSync(join(engine, "node_modules"), { recursive: true });
-      const bare = deploy("--dry-run");
+      const bare = deployWith(bootstrapEnv({ FAKE_BOOTSTRAP_NO_INSTALL: "1" }), "--dry-run");
       expect(bare.status).toBe(1);
       expect(bare.stderr).toContain("vendor/open-connector has no node_modules; run scripts/bootstrap.sh first");
       expect(bare.stdout).not.toContain("==> Building");
@@ -775,7 +830,7 @@ describe("scripts/deploy.ts", { timeout: 30_000 }, () => {
       expect(positions).toEqual([...positions].sort((a, b) => a - b));
 
       const state = readAccount();
-      expect(state.calls[0]).toBe("whoami");
+      expect(state.calls[0]).toBe("whoami --json");
       const indexOf = (prefix: string) => state.calls.findIndex((call) => call.startsWith(prefix));
       const sequence = [indexOf("whoami"), indexOf("d1 list"), indexOf("kv namespace list"), indexOf("d1 migrations apply"), indexOf("deploy")];
       expect(sequence.every((index) => index >= 0)).toBe(true);
@@ -1282,7 +1337,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       expect(result.stderr).not.toContain(hint);
       expect(result.stderr).not.toMatch(/unknown option|allow-dirty/i);
       const calls = readAccount().calls;
-      expect(calls[0]).toBe("whoami");
+      expect(calls[0]).toBe("whoami --json");
       expect(calls.some((call) => call.startsWith("deploy"))).toBe(true);
       expect(readVersion().splitmind.dirty).toBe(true);
       expect(readVersion().splitmind.commit).toBe(git(checkout, "rev-parse", "HEAD"));
@@ -1328,7 +1383,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       const result = deployAsIs({});
 
       expect(result.stderr).not.toContain(hint);
-      expect(readAccount().calls[0]).toBe("whoami");
+      expect(readAccount().calls[0]).toBe("whoami --json");
       expect(readVersion().splitmind.dirty).toBe(false);
       expect(readVersion().openconnector.commit).toBe(engineGitlink);
     });
@@ -1340,7 +1395,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       const result = deployAsIs({});
 
       expect(result.stderr).not.toContain(hint);
-      expect(readAccount().calls[0]).toBe("whoami");
+      expect(readAccount().calls[0]).toBe("whoami --json");
     });
 
     it("a re-run is not refused for the saved state or rendered config its own first run left behind", () => {
@@ -1351,7 +1406,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       const result = deployAsIs({});
 
       expect(result.stderr).not.toContain(hint);
-      expect(readAccount().calls[0]).toBe("whoami");
+      expect(readAccount().calls[0]).toBe("whoami --json");
     });
 
     it("a folder that is not a git repo is treated as dirty: refused (R3 wording), and the account is never touched", () => {
@@ -1373,7 +1428,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
 
       deployAsIs({}, "--allow-dirty");
 
-      expect(readAccount().calls[0]).toBe("whoami");
+      expect(readAccount().calls[0]).toBe("whoami --json");
       expect(readVersion().splitmind).toEqual({ commit: "unknown", dirty: true });
     });
 
@@ -1504,7 +1559,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
         const result = deployAsIs({});
 
         expect(result.stderr).not.toContain(hint);
-        expect(readAccount().calls[0]).toBe("whoami");
+        expect(readAccount().calls[0]).toBe("whoami --json");
       });
     });
 
@@ -1572,7 +1627,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
         const result = deployAsIs({});
 
         expect(result.stderr).not.toContain(sentence);
-        expect(readAccount().calls[0]).toBe("whoami");
+        expect(readAccount().calls[0]).toBe("whoami --json");
       });
 
       it("a repo with no commits deploys with --allow-dirty, recording commit unknown and dirty: true", () => {
@@ -1581,7 +1636,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
 
         deployAsIs({}, "--allow-dirty");
 
-        expect(readAccount().calls[0]).toBe("whoami");
+        expect(readAccount().calls[0]).toBe("whoami --json");
         expect(readVersion().splitmind).toEqual({ commit: "unknown", dirty: true });
       });
     });
@@ -1619,7 +1674,7 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       it("a deploy that goes ahead runs git status exactly once", () => {
         const { result, statusCalls } = withStatusCount([], () => settle());
 
-        expect(readAccount().calls[0]).toBe("whoami");
+        expect(readAccount().calls[0]).toBe("whoami --json");
         expect(result.stderr).not.toContain(hint);
         expect(statusCalls).toHaveLength(1);
         // And the reused result still lands in version.json.
@@ -1702,6 +1757,77 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
 // Interactive runs set this seam (spec #64 decision 8) because spawnSync cannot give the script a TTY. Nothing is typed:
 // a put that gets no value on stdin fails in the fake wrangler at once, so the old hidden-prompt path cannot hang.
 const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
+// Replaces fetch in the deploy process (NODE_OPTIONS=--import) with a stand-in Worker that answers /health and every
+// request scripts/verify-deployment.ts makes the way a correctly configured SplitMind Worker does, so the health check
+// and the verify step at the end of a deploy answer at once instead of hitting a made-up workers.dev host.
+// Env: FAKE_VERIFY_LOG=<file> appends one JSON line per request ({ method, path, auth }, auth being the sha256 of the
+// Authorization header or "" when there is none, so the log never holds a token); FAKE_VERIFY_FAIL=no-csp drops the
+// setup page's Content-Security-Policy, which fails exactly one verify check; FAKE_HEALTH_DOWN=1 answers /health 503.
+const FAKE_WORKER_STUB = `import { appendFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+const OFFERED = ["cloudflare_dns", "cloudflare_worker", "gmail", "mail_watch", "netlify", "notion", "slack"];
+const RUNTIME = "fake-runtime-token";
+const reply = (status, body, headers = {}) =>
+  new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
+globalThis.fetch = async (input, init = {}) => {
+  const url = new URL(String(input));
+  const method = init.method || "GET";
+  const auth = new Headers(init.headers || {}).get("authorization") || "";
+  const body = init.body === undefined ? "" : String(init.body);
+  if (process.env.FAKE_VERIFY_LOG) {
+    const hashed = auth ? createHash("sha256").update(auth).digest("hex") : "";
+    appendFileSync(process.env.FAKE_VERIFY_LOG, JSON.stringify({ method, path: url.pathname, auth: hashed }) + "\\n");
+  }
+  const key = method + " " + url.pathname;
+  if (key === "GET /health") {
+    return process.env.FAKE_HEALTH_DOWN === "1" ? reply(503, "unavailable") : reply(200, '{"ok":true}\\n');
+  }
+  if (key === "GET /setup/") {
+    const csp = "default-src 'none'; script-src 'self'; frame-ancestors 'none'";
+    return new Response("<h1>Connect your accounts</h1>", {
+      status: 200,
+      headers: { "content-type": "text/html", ...(process.env.FAKE_VERIFY_FAIL === "no-csp" ? {} : { "content-security-policy": csp }) },
+    });
+  }
+  if (key === "GET /privacy/") return new Response("<h1>SplitMind privacy policy</h1>", { status: 200, headers: { "content-type": "text/html" } });
+  if (key === "GET /.well-known/oauth-authorization-server") return reply(200, { issuer: url.origin });
+  if (key === "POST /oauth/mcp/register") return reply(400, { error: "invalid_client_metadata" });
+  if (key === "POST /oauth/mcp/token") {
+    const params = new URLSearchParams(body);
+    if (params.has("client_assertion")) {
+      return reply(401, { error: "invalid_client", error_description: "Client assertions are not supported by this gateway." });
+    }
+    return reply(401, { error: "invalid_client", error_description: "Client not found" });
+  }
+  if (key === "GET /oauth/mcp/authorize") {
+    return new Response("Invalid client_id", { status: 400, headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
+  if (key === "POST /mcp" && auth !== "Bearer " + RUNTIME) return reply(401, { error: "invalid_token" });
+  if (key === "POST /mcp") {
+    const call = JSON.parse(body);
+    const code = call.params.arguments.connectionName ? "connection_not_found" : "connection_required";
+    const result = { structuredContent: { ok: false, error: { code } } };
+    return new Response("event: message\\ndata: " + JSON.stringify({ result, jsonrpc: "2.0", id: 1 }) + "\\n\\n", {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }
+  const admin = auth.startsWith("Bearer ") && auth !== "Bearer " + RUNTIME;
+  if (key === "GET /api/connections") return admin ? reply(200, []) : reply(401, { errorCode: "unauthorized" });
+  if (key === "POST /api/runtime-tokens") return admin ? reply(201, { token: RUNTIME, record: { id: "token-1" } }) : reply(401, { errorCode: "unauthorized" });
+  if (method === "DELETE" && url.pathname.startsWith("/api/runtime-tokens/")) return reply(200, { ok: true });
+  if (auth !== "Bearer " + RUNTIME) return reply(401, { errorCode: "unauthorized" });
+  if (url.pathname.startsWith("/v1/proxy/")) return reply(403, { success: false, errorCode: "proxy_blocked" });
+  if (key === "GET /v1/providers") return reply(200, { success: true, data: OFFERED.map((service) => ({ service })) });
+  if (key === "POST /v1/actions/github.get_current_user") return reply(404, { success: false, errorCode: "unknown_action" });
+  if (url.pathname.startsWith("/v1/actions/gmail.update_") || url.pathname === "/v1/actions/gmail.stop_watch") {
+    return reply(400, { success: false, errorCode: "action_blocked" });
+  }
+  if (key === "POST /v1/actions/notion.search") return reply(400, { success: false, errorCode: "invalid_input" });
+  return reply(500, { unexpected: key });
+};
+`;
+
 const ADMIN = "OOMOL_CONNECT_ADMIN_TOKEN";
 const KEY = "OOMOL_CONNECT_ENCRYPTION_KEY";
 const KEY_NOTICE =
@@ -1711,11 +1837,11 @@ const KEY_NOTICE =
 const existingKey = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 11 + 3) % 256)).toString("base64");
 
 describe("deploy generates its own secrets (#64)", { timeout: 30_000 }, () => {
-  // Replaces fetch so the health check at the end answers at once instead of retrying a made-up workers.dev host.
+  // Answers the health check, and (since the deploy ends by running verify) every verify request, at once.
   let healthStub: string;
   beforeEach(() => {
     healthStub = join(dir, "health-stub.mjs");
-    writeFileSync(healthStub, 'globalThis.fetch = async () => new Response(\'{"ok":true}\', { status: 200 });\n');
+    writeFileSync(healthStub, FAKE_WORKER_STUB);
   });
 
   function run(env: NodeJS.ProcessEnv = {}) {
@@ -2141,6 +2267,549 @@ describe("deploy generates its own secrets (#64)", { timeout: 30_000 }, () => {
       expect(output).not.toMatch(/[A-Za-z0-9+/]{43}=/);
       expect(output).not.toContain("Admin token (shown once");
       expect(output).not.toContain("generated and stored");
+    });
+  });
+});
+
+// #64 part 2: `git clone && cd SplitMind && npm run deploy` is the whole setup. Deploy bootstraps a checkout whose
+// engine has no node_modules, logs in to Cloudflare through the browser when wrangler is not logged in, and ends by
+// running the same checks as `npm run verify`.
+describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () => {
+  let workerStub: string;
+  let verifyLog: string;
+  beforeEach(() => {
+    workerStub = join(dir, "worker-stub.mjs");
+    verifyLog = join(dir, "verify-requests.ndjson");
+    writeFileSync(workerStub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}, ...args: string[]) {
+    return deployWith({ NODE_OPTIONS: `--import=${workerStub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
+  }
+
+  const calls = () => readAccount().calls;
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const FIRST_RUN = "==> First run: preparing the checkout (scripts/bootstrap.sh)";
+
+  function requests(): { method: string; path: string; auth: string }[] {
+    return existsSync(verifyLog)
+      ? readFileSync(verifyLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; path: string; auth: string })
+      : [];
+  }
+
+  /** Requests other than the health check's: the ones verify makes. */
+  const verifyRequests = () => requests().filter((request) => request.path !== "/health");
+
+  const count = (text: string, needle: string) => text.split(needle).length - 1;
+
+  function storedAdminToken(): string {
+    const value = readAccount().secretValues.OOMOL_CONNECT_ADMIN_TOKEN;
+    expect(value, "the admin token was put").toBeDefined();
+    return value!.replace(/\n$/, "");
+  }
+
+  function seedSecrets(): void {
+    setAccount({
+      ...readAccount(),
+      secrets: ["OOMOL_CONNECT_ADMIN_TOKEN", "OOMOL_CONNECT_ENCRYPTION_KEY"],
+      secretValues: { OOMOL_CONNECT_ADMIN_TOKEN: adminToken, OOMOL_CONNECT_ENCRYPTION_KEY: encryptionKey },
+    });
+  }
+
+  /** Reads "All <n> checks passed." and checks that many PASS lines came before it and no FAIL line did. */
+  function expectAllChecksPassed(stdout: string): number {
+    const summary = stdout.match(/^All (\d+) checks passed\.$/m);
+    expect(summary, "the verify summary line").not.toBeNull();
+    const total = Number(summary![1]);
+    expect(total).toBeGreaterThanOrEqual(20);
+    expect(stdout.match(/^PASS {2}.+ {2}\(.*\)$/gm)).toHaveLength(total);
+    expect(stdout).not.toMatch(/^FAIL {2}/m);
+    return total;
+  }
+
+  describe("bootstrap (A1-A5)", () => {
+    it("A1: engine without node_modules: bootstrap runs once, before the first wrangler call, with no arguments, then the deploy completes", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run({ ...INTERACTIVE, ...bootstrapEnv() });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(bootstrapRuns()).toEqual(["argc=0 wranglerCalls=0"]);
+      expect(existsSync(join(engine, "node_modules"))).toBe(true);
+      expect(result.stdout).toContain(FIRST_RUN);
+      expect(count(result.stdout, FIRST_RUN)).toBe(1);
+      // Before anything else touches the engine or the account.
+      expect(result.stdout.indexOf(FIRST_RUN)).toBeLessThan(result.stdout.indexOf("==> Patches"));
+      expect(result.stdout.indexOf(FIRST_RUN)).toBeLessThan(result.stdout.indexOf("==> Checking Cloudflare login"));
+      expect(calls()[0]).toBe("whoami --json");
+      expect(calls().some((call) => call.startsWith("deploy"))).toBe(true);
+    });
+
+    it("A1: bootstrap's own output reaches the terminal (stdio inherited)", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run({ ...INTERACTIVE, ...bootstrapEnv() });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("fake bootstrap stdout line");
+      expect(result.stderr).toContain("fake bootstrap stderr line");
+    });
+
+    it("A2: node_modules present: bootstrap is not run and the First run line is not printed", () => {
+      const result = run({ ...INTERACTIVE, ...bootstrapEnv() });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(bootstrapRuns()).toEqual([]);
+      expect(result.stdout).not.toContain("First run");
+    });
+
+    it("A2: the second run of a fresh clone does not bootstrap again", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+      const env = { ...INTERACTIVE, ...bootstrapEnv() };
+
+      const first = run(env);
+      const second = run(env);
+
+      expect(first.status, first.stderr).toBe(0);
+      expect(second.status, second.stderr).toBe(0);
+      expect(bootstrapRuns()).toHaveLength(1);
+      expect(second.stdout).not.toContain("First run");
+    });
+
+    it("A3: bootstrap exits 3: deploy exits 1 naming the exit code, makes no wrangler call, and shows bootstrap's output", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run(bootstrapEnv({ FAKE_BOOTSTRAP_EXIT: "3" }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        "deploy: scripts/bootstrap.sh failed (exit 3); fix the error above and re-run npm run deploy",
+      );
+      expect(result.stdout).toContain(FIRST_RUN);
+      expect(result.stderr).toContain("fake bootstrap stderr line");
+      expect(bootstrapRuns()).toHaveLength(1);
+      expect(calls()).toEqual([]);
+      expect(requests()).toEqual([]);
+      expect(result.stdout).not.toContain("==> Deployed");
+    });
+
+    it("A3: the exit code in the message is the script's own (7, not a fixed 3)", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run(bootstrapEnv({ FAKE_BOOTSTRAP_EXIT: "7" }));
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("scripts/bootstrap.sh failed (exit 7)");
+      expect(calls()).toEqual([]);
+    });
+
+    it("A3: --dry-run with a failing bootstrap also exits 1 with that message and calls nothing", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run(bootstrapEnv({ FAKE_BOOTSTRAP_EXIT: "3" }), "--dry-run");
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("scripts/bootstrap.sh failed (exit 3)");
+      expect(calls()).toEqual([]);
+      expect(result.stdout).not.toContain("==> Building");
+    });
+
+    it("A3: bootstrap succeeds but leaves no node_modules: the existing no-node_modules error stands and nothing is called", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run(bootstrapEnv({ FAKE_BOOTSTRAP_NO_INSTALL: "1" }));
+
+      expect(result.status).toBe(1);
+      expect(bootstrapRuns()).toHaveLength(1);
+      expect(result.stderr).toContain("vendor/open-connector has no node_modules; run scripts/bootstrap.sh first");
+      expect(calls()).toEqual([]);
+    });
+
+    it("A5: --dry-run with node_modules missing also bootstraps, then dry-runs offline", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run(bootstrapEnv(), "--dry-run");
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(bootstrapRuns()).toEqual(["argc=0 wranglerCalls=0"]);
+      expect(result.stdout).toContain(FIRST_RUN);
+      expect(result.stdout.indexOf(FIRST_RUN)).toBeLessThan(result.stdout.indexOf("==> Patches"));
+      expect(result.stdout).toContain("==> Dry run complete; nothing was uploaded.");
+      expect(calls()).toHaveLength(1);
+      expect(calls()[0]).toMatch(/^deploy .*--dry-run/);
+    });
+
+    it("A5: --dry-run with node_modules present does not bootstrap", () => {
+      const result = run(bootstrapEnv(), "--dry-run");
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(bootstrapRuns()).toEqual([]);
+    });
+
+    it("--render-only never bootstraps, even with node_modules missing", () => {
+      run({ ...INTERACTIVE });
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run(bootstrapEnv(), "--render-only");
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(bootstrapRuns()).toEqual([]);
+      expect(result.stdout).not.toContain("First run");
+    });
+
+    describe("A4: SPLITMIND_BOOTSTRAP is a test seam, honoured only with the fake wrangler", () => {
+      // Pinned export: scripts/deploy.ts exports bootstrapCommand(env?: NodeJS.ProcessEnv), defaulting to process.env,
+      // returning the script to run (a path, or a command array whose parts are joined here): SPLITMIND_BOOTSTRAP when
+      // SPLITMIND_WRANGLER is a non-empty string, else the real scripts/bootstrap.sh.
+      const text = (env: NodeJS.ProcessEnv) => [bootstrapCommand(env)].flat().join(" ");
+
+      it("is exported", () => {
+        expect(typeof bootstrapCommand).toBe("function");
+      });
+
+      it("returns the override when SPLITMIND_WRANGLER is a non-empty string", () => {
+        expect(text({ SPLITMIND_WRANGLER: "/tmp/fake-wrangler", SPLITMIND_BOOTSTRAP: "/tmp/fake-bootstrap" })).toContain(
+          "/tmp/fake-bootstrap",
+        );
+      });
+
+      it("returns the real scripts/bootstrap.sh without an override", () => {
+        expect(text({})).toContain("scripts/bootstrap.sh");
+        expect(text({ SPLITMIND_WRANGLER: "/tmp/fake-wrangler" })).toContain("scripts/bootstrap.sh");
+      });
+
+      it("ignores the override when SPLITMIND_WRANGLER is unset or empty", () => {
+        for (const env of [
+          { SPLITMIND_BOOTSTRAP: "/tmp/fake-bootstrap" },
+          { SPLITMIND_BOOTSTRAP: "/tmp/fake-bootstrap", SPLITMIND_WRANGLER: "" },
+        ]) {
+          expect(text(env)).not.toContain("/tmp/fake-bootstrap");
+          expect(text(env)).toContain("scripts/bootstrap.sh");
+        }
+      });
+
+      it("a deploy with an empty SPLITMIND_WRANGLER does not run the override (the real script is used; the fixture has none, so it fails)", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+
+        const result = run(bootstrapEnv({ SPLITMIND_WRANGLER: "" }));
+
+        expect(bootstrapRuns()).toEqual([]);
+        expect(result.status).toBe(1);
+        // It tried the real script (which the fixture lacks) instead of stopping at the old no-node_modules error.
+        expect(result.stderr).toContain("bootstrap.sh");
+        expect(result.stderr).not.toContain("has no node_modules");
+        expect(calls()).toEqual([]);
+      });
+    });
+  });
+
+  describe("Cloudflare login (A6-A8)", () => {
+    it("already logged in: one `whoami --json`, no login, and never the bare `whoami`", () => {
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls()[0]).toBe("whoami --json");
+      expect(calls()).not.toContain("login");
+      expect(calls()).not.toContain("whoami");
+      expect(calls().filter((call) => call.startsWith("whoami"))).toHaveLength(1);
+      expect(result.stdout).toContain("==> Checking Cloudflare login");
+      expect(result.stdout).not.toContain("Not logged in");
+    });
+
+    it("A6: logged out and interactive: whoami --json, login, whoami --json, then the normal flow, and it succeeds", () => {
+      const result = run({ ...INTERACTIVE, FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls().slice(0, 4)).toEqual(["whoami --json", "login", "whoami --json", "d1 list --json"]);
+      expect(calls().filter((call) => call === "login")).toHaveLength(1);
+      expect(calls().some((call) => call.startsWith("deploy"))).toBe(true);
+      expect(readAccount().loggedIn).toBe(true);
+      expect(result.stdout).toContain("    Not logged in to Cloudflare: opening a browser to log in (wrangler login)");
+      expect(result.stdout.indexOf("==> Checking Cloudflare login")).toBeLessThan(
+        result.stdout.indexOf("Not logged in to Cloudflare"),
+      );
+      expect(result.stdout.indexOf("Not logged in to Cloudflare")).toBeLessThan(result.stdout.indexOf("==> Cloudflare resources"));
+    });
+
+    it("A6: the login does not stop the rest of the deploy from creating resources and setting secrets", () => {
+      const result = run({ ...INTERACTIVE, FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls()).toContain("login");
+      expect(readAccount().d1).toHaveLength(1);
+      expect(readAccount().kv).toHaveLength(2);
+      expect(Object.keys(readAccount().secretValues).sort()).toEqual(["OOMOL_CONNECT_ADMIN_TOKEN", "OOMOL_CONNECT_ENCRYPTION_KEY"]);
+    });
+
+    it("A7: logged out and not interactive: exit 1, the message names both ways out, and whoami --json is the only wrangler call", () => {
+      const result = run({ FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        "deploy: not logged in to Cloudflare. Run (cd vendor/open-connector && npx wrangler login) in a terminal, or set CLOUDFLARE_API_TOKEN, then re-run.",
+      );
+      expect(calls()).toEqual(["whoami --json"]);
+      expect(readAccount().d1).toEqual([]);
+      expect(readAccount().kv).toEqual([]);
+      expect(existsSync(join(checkout, "splitmind.local.json"))).toBe(false);
+    });
+
+    it("A8: logged out, login does not help: exit 1 with `still not logged in`, after exactly one login and no resources", () => {
+      const result = run({ ...INTERACTIVE, FAKE_LOGGED_OUT: "1", FAKE_LOGIN_FAILS: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("deploy: still not logged in to Cloudflare after wrangler login");
+      expect(calls()).toEqual(["whoami --json", "login", "whoami --json"]);
+      expect(result.stdout).not.toContain("==> Cloudflare resources");
+    });
+
+    it("a wrangler that cannot start keeps the could-not-start message, with no login attempt, even interactively", () => {
+      const result = run({ ...INTERACTIVE, SPLITMIND_WRANGLER: join(dir, "no-such-wrangler") });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("could not start wrangler");
+      expect(result.stderr).toContain("scripts/bootstrap.sh");
+      expect(result.stderr).not.toContain("not logged in");
+      expect(result.stdout).not.toContain("Not logged in");
+      expect(calls()).toEqual([]);
+    });
+
+    it("--dry-run never checks the login, even when logged out", () => {
+      const result = run({ FAKE_LOGGED_OUT: "1" }, "--dry-run");
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls().some((call) => call.startsWith("whoami") || call === "login")).toBe(false);
+    });
+  });
+
+  describe("verify at the end (A9-A12)", () => {
+    const generatedRun = (env: NodeJS.ProcessEnv = {}) => run({ ...INTERACTIVE, ...env });
+
+    it("A9: a first interactive run that generates the token runs verify: heading, PASS lines, summary, exit 0", () => {
+      const result = generatedRun();
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("==> Verify");
+      expectAllChecksPassed(result.stdout);
+      expect(result.stdout).toContain("PASS  GET /health returns {\"ok\":true}  (200)");
+      expect(result.stdout).toContain("PASS  an action outside the allowlist is refused  (404 unknown_action)");
+      const at = (marker: string) => result.stdout.indexOf(marker);
+      expect(at("==> Health check")).toBeGreaterThan(-1);
+      expect(at("==> Health check")).toBeLessThan(at("==> Verify"));
+      expect(at("==> Verify")).toBeLessThan(at("All "));
+      expect(at("All ")).toBeLessThan(at("==> Deployed. Open https://splitmind.fake-subdomain.workers.dev"));
+    });
+
+    it("A9: verify authenticates with the token this run generated, which appears in stdout exactly once and never in stderr", () => {
+      const result = generatedRun();
+
+      expect(result.status, result.stderr).toBe(0);
+      const token = storedAdminToken();
+      expect(token).toMatch(/^[A-Za-z0-9+/]{43}=$/);
+      expect(count(result.stdout, token)).toBe(1);
+      expect(count(result.stderr, token)).toBe(0);
+      const adminCalls = requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      expect(adminCalls).toHaveLength(1);
+      expect(adminCalls[0]!.auth).toBe(sha(`Bearer ${token}`));
+      // The generation block is still before the verify output.
+      expect(result.stdout.indexOf(token)).toBeLessThan(result.stdout.indexOf("==> Verify"));
+    });
+
+    it("A9: verify's temporary runtime token is deleted before deploy finishes", () => {
+      const result = generatedRun();
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(requests().some((request) => request.method === "DELETE" && request.path === "/api/runtime-tokens/token-1")).toBe(true);
+      expect(result.stdout).toMatch(/^PASS {2}temporary runtime token deleted /m);
+    });
+
+    it("A10: one failing verify check: exit 1, the FAIL line, the failed-of-total summary, the pinned message, no Deployed line", () => {
+      const result = generatedRun({ FAKE_VERIFY_FAIL: "no-csp" });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain("==> Verify");
+      expect(result.stdout).toContain(
+        "FAIL  the setup page has a strict Content-Security-Policy  (no Content-Security-Policy header)",
+      );
+      expect(result.stdout).toMatch(/^1 of \d+ checks failed\.$/m);
+      expect(result.stdout).not.toMatch(/^All \d+ checks passed\.$/m);
+      expect(result.stdout.match(/^PASS {2}/gm)!.length).toBeGreaterThanOrEqual(20);
+      expect(result.stderr).toContain("deploy: deployed, but 1 verify check(s) failed; see above. Re-run npm run verify after fixing.");
+      expect(result.stdout).not.toContain("==> Deployed. Open");
+      // The deploy itself went through: the secrets are stored, and the token was shown once.
+      expect(Object.keys(readAccount().secretValues)).toHaveLength(2);
+      expect(count(result.stdout, storedAdminToken())).toBe(1);
+      expect(result.stderr).not.toContain(storedAdminToken());
+    });
+
+    it("A11: secrets already set and no SPLITMIND_ADMIN_TOKEN: verify makes no request, says to run npm run verify, exit 0", () => {
+      seedSecrets();
+
+      const result = generatedRun();
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(verifyRequests()).toEqual([]);
+      expect(requests().every((request) => request.path === "/health")).toBe(true);
+      expect(result.stdout).toContain("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+      expect(result.stdout).not.toContain("==> Verify");
+      expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
+      expect(result.stdout).not.toContain(adminToken);
+      expect(result.stderr).not.toContain(adminToken);
+    });
+
+    it("A11: the same when not interactive (a plain re-run in CI without the token)", () => {
+      seedSecrets();
+
+      const result = run();
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(verifyRequests()).toEqual([]);
+      expect(result.stdout).toContain("Run npm run verify");
+    });
+
+    it("A12: SPLITMIND_ADMIN_TOKEN in the environment (non-interactive, secrets set from env): verify runs with exactly that token, and it is never printed", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("==> Verify");
+      expectAllChecksPassed(result.stdout);
+      const adminCalls = requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      expect(adminCalls).toHaveLength(1);
+      expect(adminCalls[0]!.auth).toBe(sha(`Bearer ${adminToken}`));
+      for (const output of [result.stdout, result.stderr]) {
+        expect(output).not.toContain(adminToken);
+        expect(output).not.toContain(encryptionKey);
+        expect(output).not.toContain("Admin token (shown once");
+      }
+      expect(result.stdout).not.toContain("Run npm run verify");
+    });
+
+    it("A12: secrets already set and SPLITMIND_ADMIN_TOKEN in the environment: no put, and verify runs with that token", () => {
+      seedSecrets();
+
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(calls().some((call) => call.startsWith("secret put"))).toBe(false);
+      expectAllChecksPassed(result.stdout);
+      const adminCalls = requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      expect(adminCalls).toHaveLength(1);
+      expect(adminCalls[0]!.auth).toBe(sha(`Bearer ${adminToken}`));
+      expect(result.stdout).not.toContain(adminToken);
+      expect(result.stderr).not.toContain(adminToken);
+    });
+
+    it("A12: a failing check with an environment token still exits 1 with the pinned message", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey, FAKE_VERIFY_FAIL: "no-csp" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("deployed, but 1 verify check(s) failed; see above. Re-run npm run verify after fixing.");
+      expect(result.stdout).not.toContain(adminToken);
+      expect(result.stderr).not.toContain(adminToken);
+    });
+
+    it("verify does not run when the health check fails: exit 1 with the health message and no verify request", { timeout: 60_000 }, () => {
+      const result = generatedRun({ FAKE_HEALTH_DOWN: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('deploy: /health did not return {"ok":true}');
+      expect(result.stdout).not.toContain("==> Verify");
+      expect(result.stdout).not.toContain("Run npm run verify");
+      expect(verifyRequests()).toEqual([]);
+    });
+
+    it("--dry-run runs no verify and makes no request", () => {
+      const result = run({}, "--dry-run");
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain("==> Verify");
+      expect(requests()).toEqual([]);
+    });
+  });
+
+  describe("the whole first run, end to end (the issue's `Done when`)", () => {
+    it("fresh clone: no node_modules, logged out, no secrets: bootstrap, one login, resources, secrets, health, verify, all in order", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+
+      const result = run({ ...INTERACTIVE, ...bootstrapEnv(), FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(bootstrapRuns()).toEqual(["argc=0 wranglerCalls=0"]);
+      expect(calls().slice(0, 3)).toEqual(["whoami --json", "login", "whoami --json"]);
+      const order = [
+        FIRST_RUN,
+        "==> Patches",
+        "==> Checking Cloudflare login",
+        "Not logged in to Cloudflare",
+        "==> Cloudflare resources",
+        "==> Applying D1 migrations",
+        "==> Building",
+        "==> Deploying",
+        "==> Secrets",
+        "Admin token (shown once",
+        "==> Health check",
+        "==> Verify",
+        "==> Deployed. Open https://splitmind.fake-subdomain.workers.dev",
+      ].map((marker) => ({ marker, at: result.stdout.indexOf(marker) }));
+      for (const { marker, at } of order) expect(at, `${marker} is in the output`).toBeGreaterThanOrEqual(0);
+      const positions = order.map((entry) => entry.at);
+      expect(positions).toEqual([...positions].sort((a, b) => a - b));
+      expectAllChecksPassed(result.stdout);
+      expect(count(result.stdout, storedAdminToken())).toBe(1);
+    });
+  });
+
+  describe("docs (decision 4)", () => {
+    const read = (path: string) => readFileSync(join(repo, path), "utf8");
+    const plain = (text: string) => text.replace(/[`*]/g, "").replace(/\s+/g, " ").trim();
+
+    /** The ```bash blocks of a document up to and including the first one that runs `npm run deploy`. */
+    function commandsUpToDeploy(markdown: string): string {
+      const blocks = [...markdown.matchAll(/```bash\n([\s\S]*?)```/g)].map((match) => match[1]!);
+      const last = blocks.findIndex((block) => block.includes("npm run deploy"));
+      expect(last, "a bash block with npm run deploy").toBeGreaterThan(-1);
+      return blocks.slice(0, last + 1).join("\n");
+    }
+
+    for (const [name, path] of [
+      ["docs/setup/cloudflare.md", "docs/setup/cloudflare.md"],
+      ["README.md quickstart", "README.md"],
+    ] as const) {
+      it(`${name}: the commands are git clone, cd SplitMind, npm run deploy, with no submodule flag, bootstrap or wrangler login`, () => {
+        const commands = commandsUpToDeploy(read(path));
+
+        const lines = commands.split("\n").map((line) => line.replace(/\s+#.*$/, "").trim()).filter(Boolean);
+        expect(lines.slice(0, 3)).toEqual(["git clone https://github.com/samfeder/SplitMind.git", "cd SplitMind", "npm run deploy"]);
+        expect(commands).not.toContain("--recurse-submodules");
+        expect(commands).not.toContain("scripts/bootstrap.sh");
+        expect(commands).not.toContain("wrangler login");
+      });
+
+      it(`${name}: says the first run bootstraps the checkout and opens a browser to log in to Cloudflare`, () => {
+        const text = plain(read(path));
+
+        expect(text).toMatch(/first run[^.]*bootstrap/i);
+        expect(text).toMatch(/browser[^.]*(log|sign) in[^.]*Cloudflare|Cloudflare[^.]*(log|sign) in[^.]*browser/i);
+      });
+    }
+
+    it("docs/setup/cloudflare.md still documents bootstrap.sh and wrangler login for manual use", () => {
+      const text = read("docs/setup/cloudflare.md");
+
+      expect(text).toContain("scripts/bootstrap.sh");
+      expect(text).toContain("wrangler login");
+    });
+
+    it("deploy.ts's header comment lists the new steps (bootstrap, login, verify)", () => {
+      const header = read("scripts/deploy.ts").split("\nimport ")[0]!;
+      const steps = plain(header.slice(header.indexOf("// Steps:")));
+
+      expect(steps).toMatch(/bootstrap/i);
+      expect(steps).toMatch(/login/i);
+      expect(steps).toMatch(/verify/i);
     });
   });
 });
