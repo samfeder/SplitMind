@@ -175,7 +175,7 @@ export function bootstrapCommand(env: NodeJS.ProcessEnv = process.env): string[]
  */
 function bootstrapEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = { ...env, PATH: [dirname(process.execPath), env.PATH].filter(Boolean).join(delimiter) };
-  for (const name of [...Object.values(secretSources), "CLOUDFLARE_API_TOKEN"]) delete child[name];
+  for (const name of [...Object.values(secretSources), "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL"]) delete child[name];
   return child;
 }
 
