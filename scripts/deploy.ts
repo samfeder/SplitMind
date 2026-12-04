@@ -1,5 +1,5 @@
 // Deploys SplitMind's OpenConnector Worker to the Cloudflare account wrangler is logged in to. Safe to re-run: it
-// finds the D1 database and KV namespaces it created before, and only asks for secrets that are not set yet.
+// finds the D1 database and KV namespaces it created before, and only sets secrets that are not set yet.
 //
 // Usage: node scripts/deploy.ts [--name <worker-name>] [--origin <url>] [--render-only] [--dry-run] [--allow-dirty]
 //
@@ -11,8 +11,8 @@
 //
 // Steps: check wrangler login -> create or find D1 + two KV namespaces -> render wrangler.local.jsonc -> apply D1
 // migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets -> GET /health.
-// Missing secrets are generated here when stdin and stdout are both terminals: the encryption key is never shown, the
-// admin token is shown once. Otherwise they come from SPLITMIND_ADMIN_TOKEN / SPLITMIND_ENCRYPTION_KEY.
+// Missing secrets come first from SPLITMIND_ADMIN_TOKEN / SPLITMIND_ENCRYPTION_KEY. Any still missing are generated
+// when stdin and stdout are both terminals: the encryption key is never shown, the admin token is shown once.
 // Account-specific state (resource ids, origin) is saved to splitmind.local.json, which git ignores. Secret values
 // go to wrangler on stdin only, with its logs sanitized, and are never stored by this script.
 import { spawnSync } from "node:child_process";
