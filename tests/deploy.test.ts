@@ -35,6 +35,12 @@ const key = args.slice(0, 3).join(" ");
 if (args[0] === "whoami") {
   // FAKE_LOGGED_OUT=1: not authenticated until a login call has succeeded (FAKE_LOGIN_FAILS=1 makes login do nothing).
   const loggedOut = process.env.FAKE_LOGGED_OUT === "1" && !state.loggedIn;
+  // FAKE_FLOOD_ON_WHOAMI=1: wrangler started but its output overflows spawnSync's buffer (ENOBUFS), then exits 0.
+  if (process.env.FAKE_FLOOD_ON_WHOAMI === "1") {
+    save();
+    fs.writeSync(1, "x".repeat(2 * 1024 * 1024));
+    process.exit(0);
+  }
   if (args[1] === "--json") {
     // wrangler 4.150: the JSON form exits non-zero when not authenticated.
     if (loggedOut) {
@@ -71,6 +77,8 @@ if (args[0] === "whoami") {
   // FAKE_BREAK_AFTER_SECRET_LIST=1 makes every later spawn of this stand-in fail with ENOENT (its interpreter is gone),
   // as when wrangler cannot be started at all.
   if (process.env.FAKE_BREAK_AFTER_SECRET_LIST === "1") fs.writeFileSync(process.argv[1], "#!/nonexistent/interpreter\\n");
+  // FAKE_NOEXEC_AFTER_SECRET_LIST=1 makes every later spawn fail with EACCES (the file is no longer executable).
+  if (process.env.FAKE_NOEXEC_AFTER_SECRET_LIST === "1") fs.chmodSync(process.argv[1], 0o644);
 } else if (args[0] === "secret" && args[1] === "put") {
   // What each put saw in its environment: WRANGLER_LOG_SANITIZE decides whether real wrangler logs the request body.
   (state.putEnv = state.putEnv || []).push({
@@ -89,6 +97,15 @@ if (args[0] === "whoami") {
     save();
     console.error("fake wrangler: secret put " + args[2] + " got no value on stdin");
     process.exit(1);
+  }
+  // FAKE_FLOOD_ON_PUT=<name> plays a wrangler that started and read the secret, then wrote more than 1 MiB to stdout
+  // (and echoed the value to stderr) before exiting 0: spawnSync kills it and reports ENOBUFS. Nothing is stored.
+  if (process.env.FAKE_FLOOD_ON_PUT === args[2]) {
+    (state.flooded = state.flooded || []).push(value);
+    save();
+    fs.writeSync(2, "fake wrangler debug log: request body " + value + "\\n");
+    fs.writeSync(1, "x".repeat(2 * 1024 * 1024));
+    process.exit(0);
   }
   // FAKE_ECHO_STDIN_ON_PUT=1 plays a wrangler that logs the request body to stderr and then fails.
   if (process.env.FAKE_ECHO_STDIN_ON_PUT === "1") {
@@ -130,6 +147,8 @@ interface FakeAccount {
   putEnv?: { call: string; sanitize: string | null }[];
   // The stdin of each put that FAKE_ECHO_STDIN_ON_PUT made fail.
   echoed?: string[];
+  // The stdin of each put that FAKE_FLOOD_ON_PUT made overflow spawnSync's output buffer.
+  flooded?: string[];
   // Set by a `login` call (unless FAKE_LOGIN_FAILS=1); read by `whoami --json` when FAKE_LOGGED_OUT=1.
   loggedIn?: boolean;
 }
@@ -3113,6 +3132,141 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
         expect(header).not.toMatch(/go to wrangler on stdin only/);
         expect(header.replace(/\s*\n\/\/\s*/g, " ")).toMatch(/admin token[^.]*(verify|origin)|(verify|origin)[^.]*admin token/i);
       });
+    });
+  });
+});
+
+// #199: spawnSync reports an error for a wrangler that DID start too (EPIPE, ENOBUFS, ETIMEDOUT). Only a wrangler that
+// could not be found (ENOENT) or run (EACCES) is sent to bootstrap.
+describe("a wrangler that started but failed is not sent to bootstrap (#199)", { timeout: 30_000 }, () => {
+  let healthStub: string;
+  beforeEach(() => {
+    healthStub = join(dir, "health-stub.mjs");
+    writeFileSync(healthStub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}) {
+    return deployWith({ NODE_OPTIONS: `--import=${healthStub}`, ...env });
+  }
+
+  function flooded(): string[] {
+    return (readAccount().flooded ?? []).map((value) => value.replace(/\n$/, ""));
+  }
+
+  const BASE64_43 = /[A-Za-z0-9+/]{43}=/;
+
+  it("A1: a generated admin-token put that overflows wrangler's output says the token was not set and to rotate, not bootstrap", () => {
+    const result = run({ ...INTERACTIVE, FAKE_FLOOD_ON_PUT: ADMIN });
+
+    expect(result.status, result.stderr).toBe(1);
+    // The key put (not flooded) landed; the admin put is the one that was attempted and flooded.
+    expect(readAccount().calls.filter((call) => call.startsWith("secret put")).map((call) => call.split(" ")[2])).toEqual([
+      KEY,
+      ADMIN,
+    ]);
+    expect(result.stderr).toMatch(/admin token was not set/i);
+    expect(result.stderr).toContain("rotate the admin token");
+    expect(result.stderr).not.toMatch(/bootstrap/i);
+    expect(result.stderr).not.toContain("could not start wrangler");
+    const [token] = flooded();
+    expect(token).toMatch(BASE64_43);
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain(token!);
+    expect(output).not.toContain(token!.slice(0, 20));
+    expect(output).not.toContain("Admin token (shown once");
+    // The key that did land is not printed either.
+    expect(output).not.toContain(readAccount().secretValues[KEY]!.replace(/\n$/, ""));
+  });
+
+  it("A2: a generated encryption-key put that overflows wrangler's output says the key was not set, with no bootstrap and no rotation hint", () => {
+    const result = run({ ...INTERACTIVE, FAKE_FLOOD_ON_PUT: KEY });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toMatch(/encryption key was not set/i);
+    expect(result.stderr).not.toMatch(/bootstrap/i);
+    expect(result.stderr).not.toContain("could not start wrangler");
+    expect(result.stderr).not.toContain("rotate the admin token");
+    expect(result.stderr).not.toContain("the put may have landed anyway");
+    // Only the key was attempted; the admin token is never generated after it.
+    expect(readAccount().calls.filter((call) => call.startsWith("secret put")).map((call) => call.split(" ")[2])).toEqual([KEY]);
+    const [value] = flooded();
+    expect(value).toMatch(BASE64_43);
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain(value!);
+    expect(output).not.toContain(value!.slice(0, 20));
+    expect(output).not.toContain("Admin token (shown once");
+  });
+
+  it("A3: an environment-sourced put that overflows wrangler's output names failed (ENOBUFS), never bootstrap, never the value", () => {
+    const result = run({
+      SPLITMIND_ADMIN_TOKEN: adminToken,
+      SPLITMIND_ENCRYPTION_KEY: encryptionKey,
+      FAKE_FLOOD_ON_PUT: KEY,
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain(`wrangler secret put ${KEY} failed (ENOBUFS)`);
+    expect(result.stderr).not.toMatch(/bootstrap/i);
+    expect(result.stderr).not.toContain("could not start wrangler");
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain(encryptionKey);
+    expect(output).not.toContain(adminToken);
+    expect(output).not.toContain(encryptionKey.slice(0, 20));
+    expect(output).not.toContain(adminToken.slice(0, 20));
+  });
+
+  it("A3: the same for the admin token taken from the environment", () => {
+    const result = run({
+      SPLITMIND_ADMIN_TOKEN: adminToken,
+      SPLITMIND_ENCRYPTION_KEY: encryptionKey,
+      FAKE_FLOOD_ON_PUT: ADMIN,
+    });
+
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stderr).toContain(`wrangler secret put ${ADMIN} failed (ENOBUFS)`);
+    expect(result.stderr).not.toMatch(/bootstrap/i);
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain(encryptionKey);
+    expect(output).not.toContain(adminToken);
+    expect(output).not.toContain(adminToken.slice(0, 20));
+  });
+
+  it("decision 3: a whoami that overflows wrangler's output is a failed login check, not a missing wrangler", () => {
+    const result = deployWith({ FAKE_FLOOD_ON_WHOAMI: "1" });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).not.toMatch(/bootstrap/i);
+    expect(result.stderr).not.toContain("could not start wrangler");
+    expect(result.stderr).toMatch(/not logged in to Cloudflare|failed \(ENOBUFS\)/);
+  });
+
+  describe("A4: a wrangler that cannot be found or run still gets the bootstrap hint", () => {
+    it("ENOENT during a generated put", () => {
+      const result = run({ ...INTERACTIVE, FAKE_BREAK_AFTER_SECRET_LIST: "1" });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("could not start wrangler");
+      expect(result.stderr).toContain("run scripts/bootstrap.sh first");
+      expect(result.stderr).not.toMatch(/was not set/);
+    });
+
+    it("ENOENT during an environment-sourced put", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey, FAKE_BREAK_AFTER_SECRET_LIST: "1" });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("could not start wrangler");
+      expect(result.stderr).toContain("run scripts/bootstrap.sh first");
+      expect(result.stderr).not.toMatch(/failed \(ENOENT\)/);
+    });
+
+    it("EACCES (wrangler is not executable) during a generated put", () => {
+      const result = run({ ...INTERACTIVE, FAKE_NOEXEC_AFTER_SECRET_LIST: "1" });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("could not start wrangler");
+      expect(result.stderr).toContain("run scripts/bootstrap.sh first");
+      expect(result.stderr).not.toMatch(/was not set/);
+      expect(readAccount().calls.filter((call) => call.startsWith("secret put"))).toEqual([]);
     });
   });
 });
