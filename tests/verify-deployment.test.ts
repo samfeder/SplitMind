@@ -311,7 +311,7 @@ describe("scripts/verify-deployment.ts", () => {
       const result = await verify(origin, ADMIN);
 
       expect(result.stdout).toContain("FAIL  each notion connection is a different workspace  (same account under [notion_a, notion_b])");
-      expect(result.stdout).not.toContain("notion_c]");
+      expect(result.stdout).not.toMatch(/same account under \[[^\]]*notion_c/);
       expect(result.status).toBe(1);
     });
 
