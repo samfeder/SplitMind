@@ -15,7 +15,7 @@ const OFFERED = ["slack", "gmail", "notion", "netlify", "cloudflare_dns", "cloud
 
 interface Behaviour {
   proxyOpen: boolean;
-  connections?: { service: string; connectionName: string; default: boolean; profile?: { accountId: string } }[];
+  connections?: { service: string; connectionName: string; default: boolean; profile?: { accountId: string; workspaceId?: string } }[];
   blockOpen?: boolean;
   noCsp?: boolean;
   registrationOpen?: boolean;
@@ -236,7 +236,7 @@ describe("scripts/verify-deployment.ts", () => {
     const result = await verify(origin, ADMIN);
 
     expect(result.stdout).toContain("PASS  no default notion connection  (200 2 connection(s): [notion_a, notion_b])");
-    expect(result.stdout).toContain("PASS  each notion connection is a different account  (2 connection(s))");
+    expect(result.stdout).toContain("PASS  each notion connection is a different workspace  (2 connection(s))");
     expect(result.stdout).toContain(
       "PASS  unnamed notion write is refused (MCP execute_action, no connectionName)  (ok=false connection_required)",
     );
@@ -278,6 +278,113 @@ describe("scripts/verify-deployment.ts", () => {
       "PASS  unnamed gmail write is refused (MCP execute_action, no connectionName)  (ok=false connection_required)",
     );
     expect(result.status).toBe(1);
+  });
+
+  describe("a Notion connection's identity is its workspace (#177)", () => {
+    type Row = { service: string; connectionName: string; default: boolean; profile?: { accountId: string; workspaceId?: string } };
+    const notion = (connectionName: string, accountId: string, workspaceId?: string): Row => ({
+      service: "notion",
+      connectionName,
+      default: false,
+      profile: workspaceId === undefined ? { accountId } : { accountId, workspaceId },
+    });
+
+    it("passes two workspaces reached by the same user", async () => {
+      const origin = await startWorker({
+        proxyOpen: false,
+        connections: [notion("notion_a", "user-1", "ws-A"), notion("notion_b", "user-1", "ws-B")],
+      });
+
+      const result = await verify(origin, ADMIN);
+
+      expect(result.stdout).toContain("PASS  each notion connection is a different workspace  (2 connection(s))");
+      expect(result.stdout).not.toContain("each notion connection is a different account");
+      expect(result.status).toBe(0);
+    });
+
+    it("fails two users on the same workspace, naming both aliases", async () => {
+      const origin = await startWorker({
+        proxyOpen: false,
+        connections: [notion("notion_a", "user-1", "ws-A"), notion("notion_b", "user-2", "ws-A"), notion("notion_c", "user-3", "ws-C")],
+      });
+
+      const result = await verify(origin, ADMIN);
+
+      expect(result.stdout).toContain("FAIL  each notion connection is a different workspace  (same workspace under [notion_a, notion_b])");
+      expect(result.stdout).not.toMatch(/same account under \[[^\]]*notion_c/);
+      expect(result.status).toBe(1);
+    });
+
+    it("falls back to accountId when neither connection has a workspaceId", async () => {
+      const same = await startWorker({
+        proxyOpen: false,
+        connections: [notion("notion_a", "user-1"), notion("notion_b", "user-1")],
+      });
+      const sameResult = await verify(same, ADMIN);
+      expect(sameResult.stdout).toContain(
+        "FAIL  each notion connection is a different workspace  (same account under [notion_a, notion_b])",
+      );
+      expect(sameResult.status).toBe(1);
+
+      const different = await startWorker({
+        proxyOpen: false,
+        connections: [notion("notion_a", "user-1"), notion("notion_b", "user-2")],
+      });
+      const differentResult = await verify(different, ADMIN);
+      expect(differentResult.stdout).toContain("PASS  each notion connection is a different workspace  (2 connection(s))");
+      expect(differentResult.status).toBe(0);
+    });
+
+    it("never matches a connection that has a workspaceId with one that has only an accountId", async () => {
+      const origin = await startWorker({
+        proxyOpen: false,
+        connections: [notion("notion_a", "user-1", "ws-A"), notion("notion_b", "user-1")],
+      });
+
+      const result = await verify(origin, ADMIN);
+
+      expect(result.stdout).toContain("PASS  each notion connection is a different workspace  (2 connection(s))");
+      expect(result.status).toBe(0);
+    });
+
+    it("does not match a workspaceId that equals another connection's accountId", async () => {
+      const origin = await startWorker({
+        proxyOpen: false,
+        connections: [notion("notion_a", "user-1", "shared"), notion("notion_b", "shared")],
+      });
+
+      const result = await verify(origin, ADMIN);
+
+      expect(result.stdout).toContain("PASS  each notion connection is a different workspace  (2 connection(s))");
+    });
+
+    it("treats an empty workspaceId as absent, so the accountId rule applies", async () => {
+      const origin = await startWorker({
+        proxyOpen: false,
+        connections: [notion("notion_a", "user-1", ""), notion("notion_b", "user-1", "")],
+      });
+
+      const result = await verify(origin, ADMIN);
+
+      expect(result.stdout).toContain(
+        "FAIL  each notion connection is a different workspace  (same account under [notion_a, notion_b])",
+      );
+    });
+
+    it("leaves Gmail on accountId with the account label, ignoring any workspaceId", async () => {
+      const origin = await startWorker({
+        proxyOpen: false,
+        connections: [
+          { service: "gmail", connectionName: "personal", default: false, profile: { accountId: "a@example.com", workspaceId: "ws-1" } },
+          { service: "gmail", connectionName: "work", default: false, profile: { accountId: "a@example.com", workspaceId: "ws-2" } },
+        ],
+      });
+
+      const result = await verify(origin, ADMIN);
+
+      expect(result.stdout).toContain("FAIL  each gmail connection is a different account  (same account under [personal, work])");
+      expect(result.stdout).not.toContain("each gmail connection is a different workspace");
+    });
   });
 
   it("never sends the unnamed write when a default connection exists", async () => {

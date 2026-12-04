@@ -1,0 +1,538 @@
+SplitMind patch 0034 for OpenConnector v1.9.2. Apply after 0033.
+Upstream issue: not filed yet. Notion connections carry their workspace id so duplicate checks compare the workspace, not the user (#177).
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 09:23:17 -0300
+Subject: [PATCH 1/4] 0034 tests: Notion workspace identity (#177)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/connection-service.test.ts         | 112 +++++++++++++++++++++++++
+ src/mcp.test.ts                        |  19 +++++
+ src/providers/notion/executors.test.ts |  92 ++++++++++++++++++++
+ src/server/api/runtime-api.test.ts     |  42 ++++++++++
+ 4 files changed, 265 insertions(+)
+
+diff --git a/src/connection-service.test.ts b/src/connection-service.test.ts
+index c38df350a..62c519879 100644
+--- a/src/connection-service.test.ts
++++ b/src/connection-service.test.ts
+@@ -591,6 +591,118 @@ describe("ConnectionService", () => {
+     ]);
+   });
+ 
++  // #177: a validator may name the provider workspace the credential reaches. It is stored beside accountId.
++  describe("workspace identity on the profile (#177)", () => {
++    const oauthInput = (profile: Record<string, unknown> = testProfile) =>
++      ({
++        authType: "oauth2",
++        accessToken: "access-token",
++        tokenType: "Bearer",
++        profile,
++        metadata: {},
++      }) as unknown as Extract<ResolvedCredential, { authType: "oauth2" }>;
++
++    it("stores the validator's workspaceId on an api-key profile and lists it", async () => {
++      const service = createService([apiKeyProvider], {
++        providerLoader: new FakeProviderLoader({
++          async apiKey() {
++            return {
++              profile: { accountId: "bot-1", displayName: "Ops", grantedScopes: [], workspaceId: "ws-1" },
++            } as never;
++          },
++        }),
++      });
++
++      const summary = await service.connectWithApiKey("uptimerobot", {
++        values: { apiKey: "valid-key", accountId: "account-1" },
++      });
++
++      expect(summary.profile).toMatchObject({ accountId: "bot-1", workspaceId: "ws-1" });
++      const listed = await service.listConnections();
++      expect(listed[0]!.profile).toMatchObject({ accountId: "bot-1", workspaceId: "ws-1" });
++      expect(await service.getCredential("uptimerobot")).toMatchObject({ profile: { workspaceId: "ws-1" } });
++    });
++
++    it("stores the validator's workspaceId on an OAuth profile", async () => {
++      const service = createService([oauthProvider], {
++        providerLoader: new FakeProviderLoader({
++          async oauth2() {
++            return {
++              profile: { accountId: "user-1", displayName: "Alice", grantedScopes: [], workspaceId: "ws-1" },
++            } as never;
++          },
++        }),
++      });
++
++      const summary = await service.setOAuthCredential("example", oauthInput());
++
++      expect(summary.profile).toMatchObject({ accountId: "user-1", workspaceId: "ws-1" });
++      expect(await service.getCredential("example")).toMatchObject({ profile: { workspaceId: "ws-1" } });
++    });
++
++    it("does not inherit workspaceId from the previous profile when validation returns none", async () => {
++      const service = createService([oauthProvider], {
++        providerLoader: new FakeProviderLoader({
++          async oauth2() {
++            return { profile: { accountId: "user-1", displayName: "Alice", grantedScopes: [] } };
++          },
++        }),
++      });
++
++      const summary = await service.setOAuthCredential(
++        "example",
++        oauthInput({ ...testProfile, workspaceId: "stale-workspace" }),
++      );
++
++      expect(summary.profile).toMatchObject({ accountId: "user-1" });
++      expect(summary.profile).not.toHaveProperty("workspaceId");
++      const stored = await service.getCredential("example");
++      expect(stored).toBeDefined();
++      expect((stored as { profile: object }).profile).not.toHaveProperty("workspaceId");
++    });
++
++    it("replaces a previous workspaceId with the validator's new one", async () => {
++      const service = createService([oauthProvider], {
++        providerLoader: new FakeProviderLoader({
++          async oauth2() {
++            return {
++              profile: { accountId: "user-1", displayName: "Alice", grantedScopes: [], workspaceId: "fresh" },
++            } as never;
++          },
++        }),
++      });
++
++      const summary = await service.setOAuthCredential(
++        "example",
++        oauthInput({ ...testProfile, workspaceId: "stale-workspace" }),
++      );
++
++      expect(summary.profile).toMatchObject({ workspaceId: "fresh" });
++    });
++
++    it("has no workspaceId key when the validator names none (not undefined, not empty)", async () => {
++      const service = createService([apiKeyProvider], {
++        providerLoader: new FakeProviderLoader({
++          async apiKey() {
++            return { profile: { accountId: "bot-1", displayName: "Ops", grantedScopes: [] } };
++          },
++        }),
++      });
++
++      const summary = await service.connectWithApiKey("uptimerobot", {
++        values: { apiKey: "valid-key", accountId: "account-1" },
++      });
++
++      expect(summary.profile).not.toHaveProperty("workspaceId");
++      expect(Object.keys(summary.profile).sort()).toEqual(["accountId", "displayName", "grantedScopes"]);
++      expect(Object.keys((await service.listConnections())[0]!.profile).sort()).toEqual([
++        "accountId",
++        "displayName",
++        "grantedScopes",
++      ]);
++    });
++  });
++
+   it("does not store OAuth credentials when profile validation fails", async () => {
+     const service = createService([oauthProvider], {
+       providerLoader: new FakeProviderLoader({
+diff --git a/src/mcp.test.ts b/src/mcp.test.ts
+index b6e98a98f..d0c85480a 100644
+--- a/src/mcp.test.ts
++++ b/src/mcp.test.ts
+@@ -226,6 +226,25 @@ describe("MCP server", () => {
+     });
+   });
+ 
++  // #177: list_connections returns the stored safe profile whole, so a stored workspaceId reaches the
++  // agent next to accountId, and a profile without one gains no key.
++  it("lists a stored workspaceId in the safe profile, and no key when none is stored", async () => {
++    const profile = defaultCredential.profile as unknown as Record<string, unknown>;
++    profile.workspaceId = "ws-1";
++    try {
++      await withAuthenticatedMcpClient(async (client) => {
++        const result = await client.callTool({ name: "list_connections", arguments: { service: "example_auth" } });
++        const data = (result.structuredContent as { data: Array<{ profile: Record<string, unknown> }> }).data;
++
++        expect(data[0]!.profile).toMatchObject({ accountId: "account-default", workspaceId: "ws-1" });
++        expect(data[1]!.profile).toMatchObject({ accountId: "account-secondary" });
++        expect(data[1]!.profile).not.toHaveProperty("workspaceId");
++      });
++    } finally {
++      delete profile.workspaceId;
++    }
++  });
++
+   it("keeps virtual no-auth connections discoverable without a connection grant", async () => {
+     const policy = new ActionPolicyService().createSnapshot(emptyPolicyRules(), {
+       allowedActions: [],
+diff --git a/src/providers/notion/executors.test.ts b/src/providers/notion/executors.test.ts
+index 2111765c6..75166d938 100644
+--- a/src/providers/notion/executors.test.ts
++++ b/src/providers/notion/executors.test.ts
+@@ -397,6 +397,98 @@ describe("notion oauth2 credential validation", () => {
+     );
+     await expect(credentialValidators.oauth2!(grant(userGrant()), { fetcher })).rejects.toMatchObject({ status: 401 });
+   });
++
++  // #177: the workspace is the connection's identity for duplicate detection; accountId stays the owner.
++  describe("workspace identity (#177)", () => {
++    const profileOf = (result: unknown) => (result as { profile: Record<string, unknown> }).profile;
++
++    it("returns the exchange's top-level workspace_id beside the owning user's accountId", async () => {
++      const fetcher = vi.fn(async () => jsonResponse(me));
++      const result = await credentialValidators.oauth2!(grant(userGrant()), { fetcher });
++      expect(result).toMatchObject({ profile: { accountId: ALICE, workspaceId: WORKSPACE } });
++    });
++
++    it("falls back to bot.workspace_id when the exchange has no top-level workspace_id", async () => {
++      const fetcher = vi.fn(async () => jsonResponse(me));
++      const result = await credentialValidators.oauth2!(
++        grant({ bot: { workspace_id: WORKSPACE }, owner: userGrant().owner }),
++        { fetcher },
++      );
++      expect(result).toMatchObject({ profile: { accountId: ALICE, workspaceId: WORKSPACE } });
++    });
++
++    it("prefers the top-level workspace_id over bot.workspace_id", async () => {
++      const fetcher = vi.fn(async () => jsonResponse(me));
++      const result = await credentialValidators.oauth2!(
++        grant({ ...userGrant(), bot: { workspace_id: "OTHER-WORKSPACE" } }),
++        { fetcher },
++      );
++      expect(result).toMatchObject({ profile: { workspaceId: WORKSPACE } });
++    });
++
++    it("returns workspaceId for a workspace-owned grant (the bot-profile fallback), accountId unchanged", async () => {
++      const fetcher = vi.fn(async () => jsonResponse(me));
++      const result = await credentialValidators.oauth2!(
++        grant({ workspace_id: WORKSPACE, owner: { type: "workspace", workspace: true } }),
++        { fetcher },
++      );
++      expect(result).toMatchObject({ profile: { accountId: BOT, displayName: "Skardi", workspaceId: WORKSPACE } });
++    });
++
++    it.each([
++      ["missing", {}],
++      ["empty", { workspace_id: "" }],
++      ["non-string", { workspace_id: 12345 }],
++      ["empty in both places", { workspace_id: "", bot: { workspace_id: "" } }],
++    ])("omits workspaceId when the exchange's workspace_id is %s (user-owned grant)", async (_label, extra) => {
++      const fetcher = vi.fn(async () => jsonResponse(me));
++      const result = await credentialValidators.oauth2!(grant({ owner: userGrant().owner, ...extra }), { fetcher });
++      expect(result).toMatchObject({ profile: { accountId: ALICE } });
++      expect(profileOf(result)).not.toHaveProperty("workspaceId");
++    });
++
++    it.each([
++      ["missing", {}],
++      ["empty", { workspace_id: "" }],
++    ])("omits workspaceId on the workspace-owned fallback when workspace_id is %s", async (_label, extra) => {
++      const fetcher = vi.fn(async () => jsonResponse(me));
++      const result = await credentialValidators.oauth2!(
++        grant({ owner: { type: "workspace", workspace: true }, ...extra }),
++        { fetcher },
++      );
++      expect(result).toMatchObject({ profile: { accountId: BOT } });
++      expect(profileOf(result)).not.toHaveProperty("workspaceId");
++    });
++  });
++});
++
++describe("notion apiKey credential validation (#177)", () => {
++  const profileOf = (result: unknown) => (result as { profile: Record<string, unknown> }).profile;
++  const bot = (workspaceId: unknown) => ({
++    object: "user",
++    id: BOT,
++    type: "bot",
++    name: "Skardi Bot",
++    bot: { owner: { type: "workspace", workspace: true }, workspace_name: "Skardi", workspace_id: workspaceId },
++  });
++
++  it("returns the bot's workspace_id as workspaceId, with accountId still the bot id", async () => {
++    const fetcher = vi.fn(async () => jsonResponse(bot(WORKSPACE)));
++    const result = await credentialValidators.apiKey!({ apiKey: "secret_pasted", values: {} } as never, { fetcher });
++    expect(result).toMatchObject({ profile: { accountId: BOT, displayName: "Skardi", workspaceId: WORKSPACE } });
++    expect(String(fetcher.mock.calls[0]![0])).toBe("https://api.notion.com/v1/users/me");
++  });
++
++  it.each([
++    ["empty", ""],
++    ["missing", undefined],
++    ["non-string", 7],
++  ])("omits workspaceId when the bot's workspace_id is %s", async (_label, workspaceId) => {
++    const fetcher = vi.fn(async () => jsonResponse(bot(workspaceId)));
++    const result = await credentialValidators.apiKey!({ apiKey: "secret_pasted", values: {} } as never, { fetcher });
++    expect(result).toMatchObject({ profile: { accountId: BOT } });
++    expect(profileOf(result)).not.toHaveProperty("workspaceId");
++  });
+ });
+ 
+ describe("notion comments", () => {
+diff --git a/src/server/api/runtime-api.test.ts b/src/server/api/runtime-api.test.ts
+index 20170a544..f033e7c80 100644
+--- a/src/server/api/runtime-api.test.ts
++++ b/src/server/api/runtime-api.test.ts
+@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
+ import { providerErrorCodes } from "../../core/provider-error-codes.ts";
+ import {
+   parseRuntimeActionHttpResult,
++  serializeManagedConnection,
+   serializeRuntimeAction,
+   serializeRuntimeActionResult,
+   serializeRuntimeConnectedApp,
+@@ -97,6 +98,47 @@ describe("runtime connected apps", () => {
+       marketplace: { id: "oomol", pricing: "metered" },
+     });
+   });
++
++  // #177: the safe profile's workspaceId rides next to providerAccountId, and only when one is stored.
++  describe("workspace identity (#177)", () => {
++    const notion = (profile: Record<string, unknown>): ConnectionSummary =>
++      ({
++        id: "conn-notion",
++        service: "notion",
++        connectionName: "work",
++        authType: "oauth2",
++        configured: true,
++        virtual: false,
++        default: false,
++        profile: { displayName: "Alice", grantedScopes: [], ...profile },
++      }) as unknown as ConnectionSummary;
++
++    it("serializes workspaceId beside providerAccountId, which stays the account id", () => {
++      const app = serializeRuntimeConnectedApp(notion({ accountId: "user-1", workspaceId: "ws-1" }));
++      expect(app).toMatchObject({ providerAccountId: "user-1", workspaceId: "ws-1" });
++    });
++
++    it("serializes workspaceId on the managed (management) view too", () => {
++      const app = serializeManagedConnection({
++        ...notion({ accountId: "user-1", workspaceId: "ws-1" }),
++        status: "active",
++        comment: null,
++      });
++      expect(app).toMatchObject({ providerAccountId: "user-1", workspaceId: "ws-1" });
++    });
++
++    it("has no workspaceId key when none is stored", () => {
++      const app = serializeRuntimeConnectedApp(notion({ accountId: "user-1" }));
++      expect(app).toMatchObject({ providerAccountId: "user-1" });
++      expect(app).not.toHaveProperty("workspaceId");
++      const managed = serializeManagedConnection({
++        ...notion({ accountId: "user-1" }),
++        status: "active",
++        comment: null,
++      });
++      expect(managed).not.toHaveProperty("workspaceId");
++    });
++  });
+ });
+ 
+ describe("runtime action HTTP results", () => {
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 09:39:12 -0300
+Subject: [PATCH 2/4] 0034: Notion connections carry their workspace id (#177)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/connection-service.ts         |  4 ++++
+ src/core/types.ts                 |  4 ++++
+ src/providers/notion/executors.ts | 23 +++++++++++++++++------
+ src/server/api/runtime-api.ts     |  3 +++
+ 4 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/src/connection-service.ts b/src/connection-service.ts
+index 1ba61a220..80a2a1923 100644
+--- a/src/connection-service.ts
++++ b/src/connection-service.ts
+@@ -1128,10 +1128,14 @@ export class ConnectionService {
+       parseScopeString(readLegacyString(previous?.metadata, "scope")) ??
+       previous?.profile.grantedScopes;
+ 
++    // Only this validation's answer counts: a stale workspace must not survive re-validation.
++    const workspaceId = validation.profile?.workspaceId;
++
+     return {
+       accountId,
+       displayName,
+       grantedScopes: normalizeGrantedScopes(grantedScopes),
++      ...(workspaceId ? { workspaceId } : {}),
+     };
+   }
+ 
+diff --git a/src/core/types.ts b/src/core/types.ts
+index 250dedb1f..acd120a78 100644
+--- a/src/core/types.ts
++++ b/src/core/types.ts
+@@ -449,6 +449,8 @@ export type CredentialProfile = {
+   displayName: string;
+   /** Provider-native scopes granted to this credential, when known. */
+   grantedScopes: string[];
++  /** Provider workspace the credential reaches, when the provider has one distinct from the account (Notion). */
++  workspaceId?: string;
+ };
+ 
+ /**
+@@ -461,6 +463,8 @@ export type CredentialProfileInput = {
+   displayName?: string;
+   /** Provider-native scopes granted to this credential, when known. */
+   grantedScopes?: string[];
++  /** Provider workspace the credential reaches, when the provider has one distinct from the account (Notion). */
++  workspaceId?: string;
+ };
+ 
+ /**
+diff --git a/src/providers/notion/executors.ts b/src/providers/notion/executors.ts
+index 1cfb6d2c2..4e39a38ec 100644
+--- a/src/providers/notion/executors.ts
++++ b/src/providers/notion/executors.ts
+@@ -260,19 +260,28 @@ export const credentialValidators: CredentialValidators = {
+   async oauth2(input, { fetcher }) {
+     const live = await validateNotionCredential(input.accessToken, fetcher);
+     const owner = grantOwner(input.metadata);
+-    if (!owner) {
+-      return live;
+-    }
++    const workspaceId = workspaceIdOf(input.metadata) ?? live.profile.workspaceId;
++    const { workspaceId: _liveWorkspaceId, ...liveProfile } = live.profile;
+     return {
+       profile: {
+-        accountId: owner.id,
+-        displayName: owner.name ?? live.profile.displayName,
++        ...(owner
++          ? { accountId: owner.id, displayName: owner.name ?? live.profile.displayName }
++          : liveProfile),
++        ...(workspaceId ? { workspaceId } : {}),
+       },
+       metadata: live.metadata,
+     };
+   },
+ };
+ 
++/**
++ * The workspace a token exchange or `/users/me` bot object names: top-level
++ * `workspace_id`, else `bot.workspace_id`. Only a non-empty string counts.
++ */
++function workspaceIdOf(metadata: Record<string, unknown>): string | undefined {
++  return asNonEmptyString(metadata.workspace_id) ?? asNonEmptyString(asObject(metadata.bot)?.workspace_id);
++}
++
+ /** The token's bearer value, whichever stored kind carries it. */
+ function bearerTokenOf(credential: ResolvedCredential | undefined): string {
+   if (credential?.authType === "oauth2") {
+@@ -340,14 +349,16 @@ async function validateNotionCredential(
+   accessToken: string,
+   fetcher: typeof fetch,
+ ): Promise<{
+-  profile: { accountId: string; displayName: string };
++  profile: { accountId: string; displayName: string; workspaceId?: string };
+   metadata: Record<string, unknown>;
+ }> {
+   const profile = await fetchNotionCurrentAccount(accessToken, fetcher);
++  const workspaceId = asNonEmptyString(asObject(profile.providerMetadata.bot)?.workspace_id);
+   return {
+     profile: {
+       accountId: profile.providerAccountId,
+       displayName: profile.accountLabel,
++      ...(workspaceId ? { workspaceId } : {}),
+     },
+     metadata: profile.providerMetadata,
+   };
+diff --git a/src/server/api/runtime-api.ts b/src/server/api/runtime-api.ts
+index 767615694..a61940453 100644
+--- a/src/server/api/runtime-api.ts
++++ b/src/server/api/runtime-api.ts
+@@ -69,6 +69,7 @@ export interface RuntimeActionMetadata {
+ export interface RuntimeConnectedApp {
+   id: string;
+   providerAccountId: string;
++  workspaceId?: string;
+   service: string;
+   status: "active" | "disconnected";
+   alias: string;
+@@ -147,6 +148,7 @@ export function serializeRuntimeConnectedApp(connection: ConnectionSummary, read
+   return {
+     id: connection.id,
+     providerAccountId: connection.profile.accountId,
++    ...(connection.profile.workspaceId ? { workspaceId: connection.profile.workspaceId } : {}),
+     service: connection.service,
+     status: connection.configured ? "active" : "disconnected",
+     alias: connection.connectionName,
+@@ -361,6 +363,7 @@ export function serializeManagedConnection(connection: ManagedConnectionSummary)
+     ...serializeRuntimeConnectedApp(connection),
+     status: connection.status,
+     providerAccountId: connection.profile.accountId,
++    ...(connection.profile.workspaceId ? { workspaceId: connection.profile.workspaceId } : {}),
+     comment: connection.comment,
+   };
+ }
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 10:14:12 -0300
+Subject: [PATCH 3/4] 0034: format the Notion profile spread
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/providers/notion/executors.ts | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/src/providers/notion/executors.ts b/src/providers/notion/executors.ts
+index 4e39a38ec..94b6ff3c1 100644
+--- a/src/providers/notion/executors.ts
++++ b/src/providers/notion/executors.ts
+@@ -264,9 +264,7 @@ export const credentialValidators: CredentialValidators = {
+     const { workspaceId: _liveWorkspaceId, ...liveProfile } = live.profile;
+     return {
+       profile: {
+-        ...(owner
+-          ? { accountId: owner.id, displayName: owner.name ?? live.profile.displayName }
+-          : liveProfile),
++        ...(owner ? { accountId: owner.id, displayName: owner.name ?? live.profile.displayName } : liveProfile),
+         ...(workspaceId ? { workspaceId } : {}),
+       },
+       metadata: live.metadata,
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 10:44:46 -0300
+Subject: [PATCH 4/4] 0034 tests: type the fetcher mock (TS2493 in npm run
+ typecheck)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/providers/notion/executors.test.ts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/providers/notion/executors.test.ts b/src/providers/notion/executors.test.ts
+index 75166d938..6055e2b6a 100644
+--- a/src/providers/notion/executors.test.ts
++++ b/src/providers/notion/executors.test.ts
+@@ -473,7 +473,7 @@ describe("notion apiKey credential validation (#177)", () => {
+   });
+ 
+   it("returns the bot's workspace_id as workspaceId, with accountId still the bot id", async () => {
+-    const fetcher = vi.fn(async () => jsonResponse(bot(WORKSPACE)));
++    const fetcher = vi.fn(async (_input: RequestInfo | URL) => jsonResponse(bot(WORKSPACE)));
+     const result = await credentialValidators.apiKey!({ apiKey: "secret_pasted", values: {} } as never, { fetcher });
+     expect(result).toMatchObject({ profile: { accountId: BOT, displayName: "Skardi", workspaceId: WORKSPACE } });
+     expect(String(fetcher.mock.calls[0]![0])).toBe("https://api.notion.com/v1/users/me");
+-- 
+2.34.1
+

@@ -135,7 +135,8 @@ reconnect it under an alias).
 ## 3. Every result names its account (E6.2)
 
 - `list_connections` returns each connection's `connectionName` and a safe `profile` (`accountId`, `displayName`
-  from the provider). No credentials are ever returned.
+  from the provider, and for Notion a `workspaceId`, the workspace the connection reaches; duplicate checks compare
+  it instead of the user). No credentials are ever returned.
 - A successful `execute_action` result carries a `connection` object with the same `connectionName` and `profile`.
   From the Notion spike's in-process probe (fake keys):
 

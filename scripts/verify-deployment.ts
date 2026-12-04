@@ -26,7 +26,7 @@ interface Connection {
   service: string;
   connectionName: string;
   default?: boolean;
-  profile?: { accountId?: string };
+  profile?: { accountId?: string; workspaceId?: string };
 }
 
 /** One write per provider that would change something if it ever reached a workspace. Used only with no alias. */
@@ -325,12 +325,20 @@ async function checkGuardrail(
     // Signing in to the provider as the wrong account (e.g. the browser's current Google session) stores the same
     // account under a second alias, so a call naming either alias would act there.
     if (mine.length > 1) {
-      const count = (id: string | undefined) => mine.filter((row) => id && row.profile?.accountId === id).length;
-      const repeated = mine.filter((row) => count(row.profile?.accountId) > 1).map((row) => row.connectionName);
+      // Notion's identity is its workspace when it has one, else the account (#177). The two kinds never equal each
+      // other, so a workspace id that happens to match another connection's account id is not a repeat.
+      const identityOf = (row: (typeof mine)[number]) =>
+        service === "notion" && row.profile?.workspaceId
+          ? `workspace:${row.profile.workspaceId}`
+          : row.profile?.accountId && `account:${row.profile.accountId}`;
+      const count = (id: string | undefined) => mine.filter((row) => id && identityOf(row) === id).length;
+      const repeatedRows = mine.filter((row) => count(identityOf(row)) > 1);
+      const repeated = repeatedRows.map((row) => row.connectionName);
+      const sameWhat = repeatedRows.every((row) => identityOf(row)?.startsWith("workspace:")) ? "workspace" : "account";
       check(
-        `each ${service} connection is a different account`,
+        `each ${service} connection is a different ${service === "notion" ? "workspace" : "account"}`,
         repeated.length === 0,
-        repeated.length === 0 ? `${mine.length} connection(s)` : `same account under [${repeated.join(", ")}]`,
+        repeated.length === 0 ? `${mine.length} connection(s)` : `same ${sameWhat} under [${repeated.join(", ")}]`,
       );
     }
 
