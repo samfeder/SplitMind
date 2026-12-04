@@ -66,7 +66,8 @@ The script prints each step:
    second pass the Worker answers every request with 503, so it is never reachable half-configured.
 8. **Secrets.** If the admin token or encryption key is not set, the script generates each one (32 random bytes,
    base64) and stores it as a Worker secret. There is nothing to paste. Secrets that are already set are never
-   changed. In a script or CI with no terminal, set `SPLITMIND_ADMIN_TOKEN` and `SPLITMIND_ENCRYPTION_KEY` instead.
+   changed. Generation needs a real terminal on both ends: if stdout is piped (`| tee log`) or redirected, the script
+   stops with "run deploy in a terminal to generate them, or set" the env vars, and generates nothing. In a script or CI, set `SPLITMIND_ADMIN_TOKEN` and `SPLITMIND_ENCRYPTION_KEY` instead.
 
    - `OOMOL_CONNECT_ADMIN_TOKEN` signs you in to the Web Console and approves Claude's OAuth consent. The script
      prints it **once**, after it is stored. **Save it in your password manager right then**: it is not shown again.

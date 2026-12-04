@@ -10,10 +10,11 @@
 //   --allow-dirty  Deploy even though the SplitMind tree has uncommitted changes (version.json then says dirty).
 //
 // Steps: check wrangler login -> create or find D1 + two KV namespaces -> render wrangler.local.jsonc -> apply D1
-// migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets (you paste
-// them) -> GET /health.
-// Account-specific state (resource ids, origin) is saved to splitmind.local.json, which git ignores. Secrets are
-// never read, printed or stored by this script: wrangler prompts for them directly.
+// migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets -> GET /health.
+// Missing secrets are generated here when stdin and stdout are both terminals: the encryption key is never shown, the
+// admin token is shown once. Otherwise they come from SPLITMIND_ADMIN_TOKEN / SPLITMIND_ENCRYPTION_KEY.
+// Account-specific state (resource ids, origin) is saved to splitmind.local.json, which git ignores. Secret values
+// go to wrangler on stdin only, with its logs sanitized, and are never stored by this script.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -518,7 +519,7 @@ function ensureSecrets(): void {
     return [{ name, source, value }];
   });
   for (const { name, source, value } of fromEnv) {
-    wrangler(["secret", "put", name, "--config", "wrangler.local.jsonc"], { cwd: engine, input: value });
+    putSecret(name, value);
     console.log(`    ${name}: set from ${source}`);
   }
   missing = missing.filter((name) => !fromEnv.some((secret) => secret.name === name));
@@ -552,9 +553,26 @@ function ensureSecrets(): void {
   }
 }
 
-/** True when a person can see this run. SPLITMIND_TEST_INTERACTIVE=1 exists for tests only: they have no TTY. */
-function isInteractive(): boolean {
-  return process.stdin.isTTY === true || process.env.SPLITMIND_TEST_INTERACTIVE === "1";
+/**
+ * True when a person can see this run: stdin and stdout are both terminals (a piped stdout could be logged, and the
+ * admin token is printed). SPLITMIND_TEST_INTERACTIVE=1 is honoured only with the fake wrangler (SPLITMIND_WRANGLER).
+ */
+export function isInteractive(
+  env: NodeJS.ProcessEnv = process.env,
+  stdinIsTTY: boolean | undefined = process.stdin.isTTY,
+  stdoutIsTTY: boolean | undefined = process.stdout.isTTY,
+): boolean {
+  if (stdinIsTTY === true && stdoutIsTTY === true) return true;
+  return env.SPLITMIND_TEST_INTERACTIVE === "1" && Boolean(env.SPLITMIND_WRANGLER);
+}
+
+/** Pipes a secret to wrangler on stdin, with wrangler's debug log sanitized so the request body is never written. */
+function putSecret(name: string, value: string): void {
+  wrangler(["secret", "put", name, "--config", "wrangler.local.jsonc"], {
+    cwd: engine,
+    input: value,
+    env: { WRANGLER_LOG_SANITIZE: "true" },
+  });
 }
 
 /**
@@ -563,11 +581,18 @@ function isInteractive(): boolean {
  */
 function putGenerated(name: string, value: string): void {
   try {
-    wrangler(["secret", "put", name, "--config", "wrangler.local.jsonc"], { cwd: engine, input: value });
-  } catch {
+    putSecret(name, value);
+  } catch (error) {
+    // wrangler never started: keep its hint (it names the command, not the value).
+    if ((error as Error).message.startsWith("could not start wrangler")) throw error;
+    const rotate =
+      name === "OOMOL_CONNECT_ADMIN_TOKEN"
+        ? " If a re-run says the secrets are all set, the put may have landed anyway: rotate the admin token (docs/security.md#rotate-the-admin-token)."
+        : "";
     throw new Error(
       `the ${name === "OOMOL_CONNECT_ADMIN_TOKEN" ? "admin token" : "encryption key"} was not set (wrangler secret put ${name} failed). ` +
-        "Re-run deploy: it generates a new value for each secret that is still missing and keeps the ones already set.",
+        "Re-run deploy: it generates a new value for each secret that is still missing and keeps the ones already set." +
+        rotate,
     );
   }
 }

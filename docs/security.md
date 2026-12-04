@@ -164,8 +164,9 @@ allowlist.
   ([Cloudflare providers](providers/cloudflare.md)). Use the token templates, limit each token to the accounts and zones
   Claude needs, and use a separate token per account. If you deploy from automation, give that token only the Workers,
   D1 and KV edit rights it needs.
-- [ ] **Save both secrets in a password manager** before you paste them
-  ([Cloudflare setup](setup/cloudflare.md)). Never paste them into a chat, an issue or a commit.
+- [ ] **Save the admin token in a password manager** when deploy shows it ([Cloudflare setup](setup/cloudflare.md)).
+  The encryption key is never shown, so there is nothing to save. If you need a key you can restore from a backup,
+  set `SPLITMIND_ENCRYPTION_KEY` yourself before the first deploy. Never paste either into a chat, an issue or a commit.
 - [ ] **Consent page.** Keep *Read only* unless you need writes. Name the accounts. Check the page says
   `Client domain: claude.ai`.
 - [ ] **Read-only connections.** Set `OOMOL_CONNECT_READ_ONLY_CONNECTIONS` as a Wrangler secret, never a dashboard
