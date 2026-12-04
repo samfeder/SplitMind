@@ -142,7 +142,27 @@ async function formPost(
   }
 }
 
+/**
+ * True when the admin token may be sent to this origin: https://host with no path, or plain http only to a loopback
+ * host (which never leaves the machine). Parsed, so userinfo and lookalike hosts such as http://127.0.0.1.evil fail.
+ */
+export function tokenSafeOrigin(origin: string): boolean {
+  if (!/^https?:\/\/[^/?#@\\\s]+$/.test(origin)) return false;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return false;
+  if (url.protocol === "https:") return true;
+  return url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+}
+
 export async function verify(origin: string, adminToken: string): Promise<Check[]> {
+  const tokenProblem = tokenCharsProblem(adminToken);
+  if (tokenProblem) throw new Error(`the admin token is not usable: ${tokenProblem}`);
+  if (!tokenSafeOrigin(origin)) throw new Error(`refusing to send the admin token to ${origin}: use https`);
   // The providers the deployment should offer are the ones its template allowlists.
   const template = readFileSync(join(root, "wrangler.template.jsonc"), "utf8");
   const expected = allowlistedProviders(template);
@@ -393,7 +413,7 @@ async function main(): Promise<number> {
     const statePath = join(root, "splitmind.local.json");
     origin = existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string }).origin : undefined;
   }
-  if (!origin || !/^https?:\/\/[^/\s]+$/.test(origin)) {
+  if (!origin || !tokenSafeOrigin(origin)) {
     console.error("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
     return 2;
   }
@@ -409,7 +429,7 @@ async function main(): Promise<number> {
 
   const problem = tokenCharsProblem(adminToken);
   if (problem) {
-    console.error(`verify: the admin token is not usable (${problem.replace("must be ", "")}); not sending it anywhere`);
+    console.error(`verify: the admin token is not usable (${problem}); not sending it anywhere`);
     return 2;
   }
 

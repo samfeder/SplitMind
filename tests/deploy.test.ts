@@ -3003,6 +3003,8 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
             'if [ -n "${SPLITMIND_ADMIN_TOKEN+x}" ]; then echo "SPLITMIND_ADMIN_TOKEN=set" >> "$FAKE_ENV_LOG"; else echo "SPLITMIND_ADMIN_TOKEN=unset" >> "$FAKE_ENV_LOG"; fi',
             'if [ -n "${SPLITMIND_ENCRYPTION_KEY+x}" ]; then echo "SPLITMIND_ENCRYPTION_KEY=set" >> "$FAKE_ENV_LOG"; else echo "SPLITMIND_ENCRYPTION_KEY=unset" >> "$FAKE_ENV_LOG"; fi',
             'if [ -n "${CLOUDFLARE_API_TOKEN+x}" ]; then echo "CLOUDFLARE_API_TOKEN=set" >> "$FAKE_ENV_LOG"; else echo "CLOUDFLARE_API_TOKEN=unset" >> "$FAKE_ENV_LOG"; fi',
+            'if [ -n "${CLOUDFLARE_API_KEY+x}" ]; then echo "CLOUDFLARE_API_KEY=set" >> "$FAKE_ENV_LOG"; else echo "CLOUDFLARE_API_KEY=unset" >> "$FAKE_ENV_LOG"; fi',
+            'if [ -n "${CLOUDFLARE_EMAIL+x}" ]; then echo "CLOUDFLARE_EMAIL=set" >> "$FAKE_ENV_LOG"; else echo "CLOUDFLARE_EMAIL=unset" >> "$FAKE_ENV_LOG"; fi',
             'exec "$FAKE_INNER_BOOTSTRAP"',
             "",
           ].join("\n"),
@@ -3046,6 +3048,23 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
         expect(readAccount().secretValues[ADMIN_NAME]).toBeDefined();
         expect(calls().filter((call) => call.startsWith("secret put"))).toHaveLength(2);
         expect(result.stdout).toContain("==> Verify");
+      });
+
+      it("the legacy Cloudflare global API key and account email are not passed down either (#208)", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+
+        const result = run({
+          ...INTERACTIVE,
+          ...recordingBootstrap(),
+          CLOUDFLARE_API_KEY: "fake-cloudflare-global-api-key-for-the-test",
+          CLOUDFLARE_EMAIL: "someone@example.invalid",
+        });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(bootstrapRuns()).toHaveLength(1);
+        expect(seen()).toEqual(expect.arrayContaining(["CLOUDFLARE_API_KEY=unset", "CLOUDFLARE_EMAIL=unset"]));
+        expect(seen()).not.toContain("CLOUDFLARE_API_KEY=set");
+        expect(seen()).not.toContain("CLOUDFLARE_EMAIL=set");
       });
 
       it("other variables still reach bootstrap (the fake's own FAKE_* settings work)", () => {

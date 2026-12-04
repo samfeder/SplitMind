@@ -2,8 +2,8 @@ import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { cleanPastedSecret } from "../scripts/verify-deployment.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanPastedSecret, verify as verifyDeployment } from "../scripts/verify-deployment.ts";
 
 // Runs the real scripts/verify-deployment.ts against a stand-in Worker: a local HTTP server that answers like
 // OpenConnector does. One variant follows the SplitMind policy; the other leaves the raw proxy open.
@@ -524,5 +524,218 @@ describe("an admin token that cannot be sent as a header (R6)", () => {
     const result = await verify(origin, ADMIN);
 
     expect(result.status).toBe(0);
+  });
+});
+
+describe("verify() guards the admin token itself (#208)", () => {
+  // Calls the exported verify() directly, so a future caller that skips the callers' own checks is still safe.
+  const left = "L".repeat(24);
+  const right = "R".repeat(24);
+  const TOKEN_MESSAGE = "the admin token is not usable: must be printable ASCII with no spaces or control characters";
+
+  /** Every fetch verify() makes, passed through to the real fetch (so a stand-in server still answers). */
+  function watchFetch() {
+    const real = globalThis.fetch;
+    const urls: string[] = [];
+    const spy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      urls.push(String(input instanceof Request ? input.url : input));
+      return real(input, init);
+    });
+    return { urls, spy };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  describe("the token's characters", () => {
+    const badTokens: [string, string][] = [
+      ["an embedded newline", `${left}\n${right}`],
+      ["an embedded carriage return", `${left}\r${right}`],
+      ["an embedded tab", `${left}\t${right}`],
+      ["an embedded space", `${left} ${right}`],
+      ["a DEL character", `${left}\u007f${right}`],
+      ["a non-ASCII character", `${left}\u00e9${right}`],
+      ["a trailing newline", `${left}\n`],
+      ["nothing at all", ""],
+    ];
+
+    for (const [label, token] of badTokens) {
+      it(`rejects ${label} before any request, with the stated message and without the token in it`, async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        const { urls } = watchFetch();
+
+        const failure = await verifyDeployment(origin, token).then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+
+        expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
+        expect(failure!.message).toBe(TOKEN_MESSAGE);
+        expect(failure!.message).not.toContain(left);
+        expect(failure!.message).not.toContain(right);
+        expect(urls).toEqual([]);
+        expect(deletedTokens).toEqual([]);
+        expect(toolCalls).toEqual([]);
+      });
+    }
+
+    it("still runs every check for an ordinary printable token on a loopback http origin (control)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+
+      const checks = await verifyDeployment(origin, ADMIN);
+
+      expect(checks).toHaveLength(28);
+      expect(checks.filter((check) => !check.ok)).toEqual([]);
+      expect(deletedTokens).toEqual(["token-1"]);
+    });
+  });
+
+  describe("the origin", () => {
+    const refused = (origin: string) => `refusing to send the admin token to ${origin}: use https`;
+
+    const unsafeOrigins = [
+      "http://example.invalid",
+      "http://example.invalid:8080",
+      "http://example.com",
+      "http://127.0.0.1.example.invalid",
+      "http://localhost.example.invalid",
+      "http://localhost@example.invalid",
+      "http://127.0.0.1@example.invalid",
+      "http://[::1]@example.invalid",
+      "http://localhostx",
+      "http://10.0.0.5",
+    ];
+
+    for (const origin of unsafeOrigins) {
+      it(`rejects ${origin} before any request, naming it and saying to use https`, async () => {
+        const { urls } = watchFetch();
+
+        const failure = await verifyDeployment(origin, ADMIN).then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+
+        expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
+        expect(failure!.message).toBe(refused(origin));
+        expect(failure!.message).not.toContain(ADMIN);
+        expect(urls).toEqual([]);
+      });
+    }
+
+    it("sends the bearer header to an https origin (control: https is allowed; the stubbed fetch answers 500)", async () => {
+      const seen: { url: string; authorization: string | null }[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        seen.push({
+          url: String(input instanceof Request ? input.url : input),
+          authorization: new Headers(init?.headers).get("authorization"),
+        });
+        return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });
+      });
+
+      const outcome = await verifyDeployment("https://worker.example.invalid", ADMIN).then(
+        () => undefined,
+        (error: unknown) => error as Error,
+      );
+
+      // Whatever verify() makes of the 500s, it must not have refused the origin or the token.
+      expect(outcome?.message ?? "").not.toMatch(/refusing|not usable/);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.every((request) => request.url.startsWith("https://worker.example.invalid/"))).toBe(true);
+      expect(seen.some((request) => request.authorization === `Bearer ${ADMIN}`)).toBe(true);
+    });
+
+    it("accepts http://localhost:<port> (loopback never leaves the machine)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      const localhost = origin.replace("127.0.0.1", "localhost");
+
+      const checks = await verifyDeployment(localhost, ADMIN);
+
+      // The stand-in names 127.0.0.1 as its issuer, so only that one check differs; every request was still sent.
+      expect(checks).toHaveLength(28);
+      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual(["OAuth discovery names this origin as issuer"]);
+      expect(deletedTokens).toEqual(["token-1"]);
+    });
+
+    it("accepts http://[::1]:<port> (loopback)", async () => {
+      const requests: string[] = [];
+      const v6 = createServer((request, response) => {
+        requests.push(`${request.method} ${request.url} ${request.headers.authorization ?? ""}`);
+        send(response, 500, { unexpected: request.url });
+      });
+      const listening = await new Promise<boolean>((done) => {
+        v6.once("error", () => done(false));
+        v6.listen(0, "::1", () => done(true));
+      });
+      if (!listening) return; // no IPv6 loopback on this machine
+      try {
+        const port = (v6.address() as AddressInfo).port;
+
+        const outcome = await verifyDeployment(`http://[::1]:${port}`, ADMIN).then(
+          () => undefined,
+          (error: unknown) => error as Error,
+        );
+
+        expect(outcome?.message ?? "").not.toMatch(/refusing|not usable/);
+        expect(requests.length).toBeGreaterThan(0);
+        expect(requests.some((line) => line.endsWith(`Bearer ${ADMIN}`))).toBe(true);
+      } finally {
+        await new Promise((done) => v6.close(done));
+      }
+    });
+  });
+});
+
+describe("npm run verify (main) applies the same origin and token rules (#208)", () => {
+  const MAIN_TOKEN_MESSAGE =
+    "verify: the admin token is not usable (must be printable ASCII with no spaces or control characters); not sending it anywhere";
+
+  async function runWith(args: string[], token: string) {
+    const child = spawn(process.execPath, [script, ...args], { env: { ...process.env, SPLITMIND_ADMIN_TOKEN: token } });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const status = await new Promise<number | null>((done) => child.on("close", done));
+    return { status, stdout, stderr };
+  }
+
+  for (const origin of ["http://example.com", "http://example.invalid", "http://localhost.example.invalid", "http://localhost@example.invalid"]) {
+    it(`--origin ${origin} exits 2 with the https hint, before printing or sending anything`, async () => {
+      const result = await runWith(["--origin", origin], ADMIN);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: pass --origin https://<host> (no path)");
+      expect(result.stdout).not.toContain("Verifying");
+      expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    });
+  }
+
+  it("--origin http://localhost:<port> is still accepted (loopback) and the run goes ahead", async () => {
+    const origin = await startWorker({ proxyOpen: false });
+
+    const result = await runWith(["--origin", origin.replace("127.0.0.1", "localhost")], ADMIN);
+
+    // Exit 1, not 2: it ran (the stand-in's issuer says 127.0.0.1, so one check fails) instead of refusing the origin.
+    expect(result.status, result.stderr).toBe(1);
+    expect(result.stdout).toContain("Verifying http://localhost:");
+    expect(result.stdout).toContain("1 of 28 checks failed.");
+    expect(deletedTokens).toEqual(["token-1"]);
+  });
+
+  it("a bad admin token is refused with the full message, including 'must be printable ASCII', and nothing is sent", async () => {
+    const origin = await startWorker({ proxyOpen: false });
+    const left = "L".repeat(24);
+    const right = "R".repeat(24);
+
+    const result = await runWith(["--origin", origin], `${left}\n${right}`);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain(MAIN_TOKEN_MESSAGE);
+    expect(result.stdout + result.stderr).not.toContain(left);
+    expect(result.stdout + result.stderr).not.toContain(right);
+    expect(deletedTokens).toEqual([]);
+    expect(toolCalls).toEqual([]);
   });
 });
