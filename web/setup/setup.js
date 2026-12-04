@@ -103,12 +103,18 @@ export function accountsOf(connections, service) {
   return connections.filter((c) => c.service === service && c.configured && !c.virtual && !c.marketplace);
 }
 
-/** Same rule as scripts/verify-deployment.ts: one account iff both have a non-empty profile.accountId and they are ===. */
+/**
+ * Same rule as scripts/verify-deployment.ts: a connection's identity is profile.workspaceId when it has one (Notion),
+ * else profile.accountId. One account iff both identities are non-empty and ===.
+ */
 export function sameAccountAs(connections, service, nickname) {
   const accounts = accountsOf(connections, service);
-  const mine = accounts.find((c) => c.connectionName === nickname)?.profile?.accountId;
+  // A workspace id and an account id never equal each other, even when the strings do.
+  const identityOf = (c) =>
+    c?.profile?.workspaceId ? `workspace:${c.profile.workspaceId}` : c?.profile?.accountId && `account:${c.profile.accountId}`;
+  const mine = identityOf(accounts.find((c) => c.connectionName === nickname));
   if (!mine) return undefined;
-  return accounts.find((c) => c.connectionName !== nickname && c.profile?.accountId === mine)?.connectionName;
+  return accounts.find((c) => c.connectionName !== nickname && identityOf(c) === mine)?.connectionName;
 }
 
 /** Heuristic: another connection whose account the new nickname names (email local part or display name). Warns only. */
@@ -376,8 +382,14 @@ export function describeConnected({ service, nickname, connections, existedBefor
   // grant. A different (lookalike) account is revoked as usual.
   if (duplicateOf) {
     const name = TITLES[service] ?? service;
+    const bothHaveWorkspace =
+      service === "notion" &&
+      Boolean(found?.profile?.workspaceId) &&
+      Boolean(accountsOf(connections, service).find((c) => c.connectionName === duplicateOf)?.profile?.workspaceId);
     const text =
-      service === "notion"
+      bothHaveWorkspace
+        ? `${nickname} reaches the same Notion workspace as ${duplicateOf}, so it adds nothing. Undo removes ${nickname}; Keep leaves both.`
+        : service === "notion"
         ? `${nickname} signed in as the same Notion user as ${duplicateOf}. If you meant to connect a different workspace, that's fine: press Keep. If not, Undo removes ${nickname}.`
         : `${nickname} is the same ${name} account as ${duplicateOf}${label}. Undo removes ${nickname} so you can connect a different account.`;
     return { kind: "warn", text, undo: { revoke: false } };
