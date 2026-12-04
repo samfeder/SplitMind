@@ -22,8 +22,9 @@ and this repository holds the overlay that deploys and configures it.
 Getting started:
 
 ```sh
-git clone --recurse-submodules https://github.com/samfeder/SplitMind.git
+git clone https://github.com/samfeder/SplitMind.git
 cd SplitMind
+npm run deploy   # first run bootstraps the checkout and logs in to Cloudflare; for development only, run scripts/bootstrap.sh
 ```
 
 Security issues: see [SECURITY.md](SECURITY.md).

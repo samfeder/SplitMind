@@ -9,18 +9,20 @@
 //   --dry-run      Build and bundle with placeholder resource ids; needs no Cloudflare login and changes nothing.
 //   --allow-dirty  Deploy even though the SplitMind tree has uncommitted changes (version.json then says dirty).
 //
-// Steps: bootstrap the checkout if vendor/open-connector has no node_modules (scripts/bootstrap.sh) -> check wrangler
-// login, opening a browser to log in when run in a terminal and not yet logged in -> create or find D1 + two KV namespaces -> render wrangler.local.jsonc -> apply D1
-// migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets -> GET /health -> run the
-// `npm run verify` checks when this run holds the admin token (generated now, or SPLITMIND_ADMIN_TOKEN).
+// Steps: bootstrap the checkout if vendor/open-connector has no node_modules (scripts/bootstrap.sh) -> check the
+// wrangler login, opening a browser to log in when run in a terminal and not yet logged in -> create or find D1 + two
+// KV namespaces -> render wrangler.local.jsonc -> apply D1 migrations -> apply any new patches -> build with the
+// trimmed catalog -> deploy -> set missing secrets -> GET /health -> run the `npm run verify` checks when this run
+// holds the admin token (generated now, or SPLITMIND_ADMIN_TOKEN).
 // Missing secrets come first from SPLITMIND_ADMIN_TOKEN / SPLITMIND_ENCRYPTION_KEY. Any still missing are generated
 // when stdin and stdout are both terminals: the encryption key is never shown, the admin token is shown once.
 // Account-specific state (resource ids, origin) is saved to splitmind.local.json, which git ignores. Secret values
-// go to wrangler on stdin only, with its logs sanitized, and are never stored by this script.
+// are piped to wrangler's stdin with its logs sanitized, and this script never stores them. The admin token is also
+// sent, as a Bearer header, to the deployment's own https origin by the verify step.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 // Only node builtins at the top level: `npm run deploy` runs on a fresh clone with no root node_modules.
@@ -37,8 +39,17 @@ const secretSources: Record<string, string> = {
   OOMOL_CONNECT_ENCRYPTION_KEY: "SPLITMIND_ENCRYPTION_KEY",
 };
 
+/** An admin token is sent in an Authorization header, so it must be printable ASCII (no spaces or controls). */
+export function tokenCharsProblem(value: string): string | undefined {
+  return /^[\x21-\x7e]+$/.test(value) ? undefined : "must be printable ASCII with no spaces or control characters";
+}
+
 // Returns why a secret value is unusable, without repeating the value.
 export function secretProblem(name: string, value: string): string | undefined {
+  if (name === "OOMOL_CONNECT_ADMIN_TOKEN") {
+    const problem = tokenCharsProblem(value);
+    if (problem) return problem;
+  }
   if (name === "OOMOL_CONNECT_ENCRYPTION_KEY") {
     const bytes = Buffer.from(value, "base64");
     if (bytes.length !== 32 || bytes.toString("base64") !== value) {
@@ -158,12 +169,22 @@ export function bootstrapCommand(env: NodeJS.ProcessEnv = process.env): string[]
   return ["bash", join(root, "scripts/bootstrap.sh")];
 }
 
+/**
+ * The environment for bootstrap: the node running deploy comes first on PATH (so bootstrap's node and npm are the
+ * same ones), and the secrets and Cloudflare token deploy holds are not handed to a script that does not need them.
+ */
+function bootstrapEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const child: NodeJS.ProcessEnv = { ...env, PATH: [dirname(process.execPath), env.PATH].filter(Boolean).join(delimiter) };
+  for (const name of [...Object.values(secretSources), "CLOUDFLARE_API_TOKEN"]) delete child[name];
+  return child;
+}
+
 /** Runs scripts/bootstrap.sh (submodule, install, patches) when the engine has no node_modules yet. */
 function bootstrapIfNeeded(): void {
   if (existsSync(join(engine, "node_modules"))) return;
   console.log("==> First run: preparing the checkout (scripts/bootstrap.sh)");
   const [command, ...args] = bootstrapCommand();
-  const result = spawnSync(command!, args, { cwd: root, stdio: "inherit", env: process.env });
+  const result = spawnSync(command!, args, { cwd: root, stdio: "inherit", env: bootstrapEnvironment() });
   if (result.error || result.status !== 0) {
     const exit = result.error ? `could not start: ${result.error.message}` : `exit ${result.status}`;
     throw new Error(`scripts/bootstrap.sh failed (${exit}); fix the error above and re-run npm run deploy`);
@@ -183,6 +204,10 @@ function ensureLoggedIn(): void {
     }
   };
   if (whoami()) return;
+  if (process.env.CLOUDFLARE_API_TOKEN) {
+    throw new Error("Cloudflare rejected CLOUDFLARE_API_TOKEN (wrangler whoami failed); check the token and its permissions.");
+  }
+  console.log("    (wrangler whoami failed; if you are logged in, the cause is in wrangler's output above)");
   if (!isInteractive()) {
     throw new Error(
       "not logged in to Cloudflare. Run (cd vendor/open-connector && npx wrangler login) in a terminal, or set CLOUDFLARE_API_TOKEN, then re-run.",
@@ -785,10 +810,29 @@ async function main(): Promise<number> {
     console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
     return 0;
   }
+  if (!/^https:\/\/[^/\s]+$/.test(state.origin)) {
+    console.error("deploy: not running verify against a non-https origin");
+    console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+    return 0;
+  }
+  const tokenProblem = tokenCharsProblem(adminToken);
+  if (tokenProblem) {
+    console.error(`deploy: SPLITMIND_ADMIN_TOKEN is not usable for verify (${tokenProblem}); deployed, but not verified`);
+    return 1;
+  }
   console.log("==> Verify");
-  // Imported here, not at the top: verify-deployment.ts imports this file.
-  const { verify } = await import("./verify-deployment.ts");
-  const checks = await verify(state.origin, adminToken);
+  let checks;
+  try {
+    // Imported here, not at the top: verify-deployment.ts imports this file.
+    const { verify } = await import("./verify-deployment.ts");
+    checks = await verify(state.origin, adminToken);
+  } catch (error) {
+    const message = (error as Error).message.split(adminToken).join("[redacted]");
+    console.error(
+      `deploy: deployed, but verify could not run: ${message}. The deploy and its secrets are in place; run npm run verify.`,
+    );
+    return 1;
+  }
   for (const { name, ok, detail } of checks) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}  (${detail})`);
   }
