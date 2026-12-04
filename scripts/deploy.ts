@@ -198,7 +198,7 @@ function ensureLoggedIn(): void {
       wrangler(["whoami", "--json"]);
       return true;
     } catch (error) {
-      // wrangler never started: that is not a login problem.
+      // wrangler could not be found: that is not a login problem.
       if ((error as Error).message.startsWith("could not start wrangler")) throw error;
       return false;
     }
@@ -218,6 +218,11 @@ function ensureLoggedIn(): void {
   if (!whoami()) throw new Error("still not logged in to Cloudflare after wrangler login");
 }
 
+function redact(output: string | null | undefined, secret: string | undefined): string {
+  const text = output ?? "";
+  return secret ? text.split(secret).join("[redacted]") : text;
+}
+
 function wrangler(
   args: string[],
   options: { cwd?: string; interactive?: boolean; env?: NodeJS.ProcessEnv; input?: string } = {},
@@ -230,14 +235,20 @@ function wrangler(
     stdio: options.interactive ? "inherit" : [options.input === undefined ? "inherit" : "pipe", "pipe", "pipe"],
     env: { ...process.env, WRANGLER_SEND_METRICS: "false", ...options.env },
   });
+  const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOENT" || code === "EACCES") {
+    // Not a wrangler failure: it cannot be run, usually because the engine's node_modules is missing.
+    throw new Error(`could not start wrangler (${command}: ${result.error!.message}); run scripts/bootstrap.sh first`);
+  }
   if (result.error) {
-    // Not a wrangler failure: it never started, usually because the engine's node_modules is missing.
-    throw new Error(`could not start wrangler (${command}: ${result.error.message}); run scripts/bootstrap.sh first`);
+    // wrangler started and then failed (EPIPE, ENOBUFS, ETIMEDOUT): not a bootstrap problem. The message names only
+    // the code, never the input, and any output is redacted like the non-zero exit path below.
+    if (!options.interactive) process.stderr.write(redact(result.stderr, options.input));
+    throw new Error(`wrangler ${args.slice(0, 3).join(" ")} failed (${code ?? "unknown error"})`);
   }
   if (result.status !== 0) {
     // A secret passed as `input` must never reach the terminal, even if wrangler were to echo it back.
-    const stderr = result.stderr ?? "";
-    if (!options.interactive) process.stderr.write(options.input ? stderr.split(options.input).join("[redacted]") : stderr);
+    if (!options.interactive) process.stderr.write(redact(result.stderr, options.input));
     throw new Error(`wrangler ${args.slice(0, 3).join(" ")} failed (exit ${result.status})`);
   }
   return result.stdout ?? "";
