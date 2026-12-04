@@ -322,13 +322,15 @@ apply: an account whose policy refuses one of the three is skipped for that run.
 minutes.
 
 **What it stores.** Two D1 tables (migration `0019_email_watch.sql`, plus indexes in `0020_email_watch_indexes.sql`, one of which
-`0021_email_watch_drop_connection_index.sql` drops again; `0022_email_watch_cursor_state.sql` adds three cursor columns; `0023_email_watch_cursor_created_at.sql` adds `created_at`):
+`0021_email_watch_drop_connection_index.sql` drops again; `0022_email_watch_cursor_state.sql` adds three cursor columns; `0023_email_watch_cursor_created_at.sql` adds `created_at`;
+`0024_email_watch_page_progress.sql` adds `page_done`):
 
 - `email_watch_cursors`: per account, the Gmail history id it has read up to, a page token while it is part-way
   through a backlog, the last run time and a catch-up flag, the time of the last successful read (`last_success_at`),
   the time the "could not read" item was left for the current failure streak (`failing_notice_at`) and the id of the
   Gmail connection the alias pointed at when the cursor was written (`connection_id`), and when the row was first
-  written (`created_at`; migration 0023 backfills it from `last_success_at`, else `last_run_at`).
+  written (`created_at`; migration 0023 backfills it from `last_success_at`, else `last_run_at`), and while part-way
+  through a page, the Gmail message id of the last message on it already handled (`page_done`).
 - `email_watch_items`: one row per kept message: the account alias, Gmail's message and thread ids, the sender's
   **domain** (not the address), the subject (control characters removed, at most 200 characters), the category and
   rule id, the received time, status (`pending` or `acknowledged`) and a duplicate key. The same alert in the same

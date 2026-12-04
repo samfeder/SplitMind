@@ -1,0 +1,1317 @@
+SplitMind patch 0036 for OpenConnector v1.9.2. Apply after 0035.
+Upstream issue: not filed yet. The email watch remembers how far it got inside a history page, so a long page is read once (#194).
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 18:11:47 -0300
+Subject: [PATCH 1/6] test: long history page read once (#194)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ migrations/0024_email_watch_page_progress.sql |   4 +
+ .../0024_email_watch_page_progress.sql        |   4 +
+ src/server/email-watch/migration.test.ts      |  13 +-
+ src/server/email-watch/watcher.test.ts        | 332 ++++++++++++++++++
+ .../storage/postgres/runtime-store.test.ts    |   4 +-
+ .../storage/sqlite/runtime-store.test.ts      |   1 +
+ 6 files changed, 352 insertions(+), 6 deletions(-)
+ create mode 100644 migrations/0024_email_watch_page_progress.sql
+ create mode 100644 migrations/postgresql/0024_email_watch_page_progress.sql
+
+diff --git a/migrations/0024_email_watch_page_progress.sql b/migrations/0024_email_watch_page_progress.sql
+new file mode 100644
+index 00000000..6a4ee71d
+--- /dev/null
++++ b/migrations/0024_email_watch_page_progress.sql
+@@ -0,0 +1,4 @@
++-- Email watch (#194). page_done: the Gmail message id of the last message on the page at page_token that the watcher
++-- has finished with (fetched, or skipped as a permanent failure). A paused poll resumes after it instead of reading the
++-- page again from its start. Null when nothing on the page is finished. Never anything but a message id.
++alter table email_watch_cursors add column page_done text;
+diff --git a/migrations/postgresql/0024_email_watch_page_progress.sql b/migrations/postgresql/0024_email_watch_page_progress.sql
+new file mode 100644
+index 00000000..6a4ee71d
+--- /dev/null
++++ b/migrations/postgresql/0024_email_watch_page_progress.sql
+@@ -0,0 +1,4 @@
++-- Email watch (#194). page_done: the Gmail message id of the last message on the page at page_token that the watcher
++-- has finished with (fetched, or skipped as a permanent failure). A paused poll resumes after it instead of reading the
++-- page again from its start. Null when nothing on the page is finished. Never anything but a message id.
++alter table email_watch_cursors add column page_done text;
+diff --git a/src/server/email-watch/migration.test.ts b/src/server/email-watch/migration.test.ts
+index 09b0b8f1..2179b549 100644
+--- a/src/server/email-watch/migration.test.ts
++++ b/src/server/email-watch/migration.test.ts
+@@ -38,14 +38,16 @@ describe("0019_email_watch migration (sqlite and D1)", () => {
+     expect(names.indexOf("0019_email_watch.sql")).toBe(names.indexOf("0018_connection_retirement.sql") + 1);
+   });
+ 
+-  it("creates email_watch_cursors with exactly the specified columns (after every migration: 0022 adds three, patch 0015; 0023 adds created_at, patch 0016)", async () => {
++  it("creates email_watch_cursors with exactly the specified columns (after every migration: 0022 adds three, patch 0015; 0023 adds created_at, patch 0016; 0024 adds page_done, #194)", async () => {
+     const found = await columns(open(), "email_watch_cursors");
+     expect(found.map((column) => column.name).sort()).toEqual(
+-      ["catch_up", "connection_id", "connection_name", "created_at", "failing_notice_at", "history_id", "last_run_at", "last_success_at", "page_token"].sort(),
++      ["catch_up", "connection_id", "connection_name", "created_at", "failing_notice_at", "history_id", "last_run_at", "last_success_at", "page_done", "page_token"].sort(),
+     );
+     const byName = Object.fromEntries(found.map((column) => [column.name, column]));
+     expect(byName.connection_name!.pk).toBe(1);
+     expect(byName.page_token!.notnull).toBe(0);
++    expect(byName.page_done?.type.toLowerCase()).toBe("text");
++    expect(byName.page_done).toMatchObject({ notnull: 0, dflt_value: null, pk: 0 });
+   });
+ 
+   it("creates email_watch_items with exactly the specified columns and nothing that could hold mail content", async () => {
+@@ -428,8 +430,8 @@ describe("0022_email_watch_cursor_state migration (patch 0015)", () => {
+     }
+     expect(byName.connection_name).toMatchObject({ pk: 1 });
+     expect(byName.catch_up).toMatchObject({ notnull: 1, dflt_value: "0" });
+-    // Patch 0016: 0023 adds created_at after this migration, so every migration leaves nine columns.
+-    expect(found).toHaveLength(9);
++    // Patch 0016: 0023 adds created_at after this migration; #194: 0024 adds page_done, so every migration leaves ten columns.
++    expect(found).toHaveLength(10);
+   });
+ 
+   it("applies on top of a database that has 0021 and cursor rows: the rows stay and last_success_at is their last_run_at", () => {
+@@ -536,7 +538,8 @@ describe("0023_email_watch_cursor_created_at migration (patch 0016, #125)", () =
+     expect(byName.created_at).toMatchObject({ notnull: 0, dflt_value: null, pk: 0 });
+     expect(byName.connection_name).toMatchObject({ pk: 1 });
+     expect(byName.history_id).toMatchObject({ notnull: 1 });
+-    expect(found).toHaveLength(9);
++    // #194: 0024 adds page_done after this migration.
++    expect(found).toHaveLength(10);
+   });
+ 
+   it("backfills created_at with coalesce(last_success_at, last_run_at) on rows that exist before 0023", () => {
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index 433838e3..bdc7159c 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -4147,3 +4147,335 @@ describe("a cursor with no recorded fingerprint still gets its failing notice on
+     expect(await failingItems(r)).toHaveLength(1);
+   });
+ });
++
++// #194: a history page is read once across invocations. One Gmail history record can carry many messagesAdded, so a
++// page can hold more messages than one invocation can fetch. The cursor then has to remember how far it got inside
++// the page (email_watch_cursors.page_done: the Gmail id of the last message finished on the page at page_token),
++// or the page is read again from its start and the cursor never advances.
++
++/**
++ * A mailbox whose history pages each hold ONE record carrying every message of the page in messagesAdded, as Gmail
++ * can answer (FakeMailbox itself lists one message per record). `pages[i]` is the ids on page i; page i is read with
++ * pageToken `g<i>` (page 0 with none). An id may appear on two pages. The messages themselves are fetched from the
++ * plain FakeMailbox store, so an id must have been delivered.
++ */
++class OneRecordPagesMailbox extends FakeMailbox {
++  pages: string[][] = [];
++
++  override rest(pathname: string, params: URLSearchParams): Response {
++    if (pathname !== "/history" || this.pages.length === 0) return super.rest(pathname, params);
++    this.requests.push({ kind: "history", params });
++    const body: Record<string, unknown> = { historyId: this.historyId };
++    if (Number(params.get("startHistoryId")) >= Number(this.historyId)) return Response.json(body);
++    const index = params.get("pageToken") ? Number(params.get("pageToken")!.slice(1)) : 0;
++    const ids = this.pages[index] ?? [];
++    body.history = [
++      {
++        id: String(1001 + index),
++        messages: ids.map((id) => ({ id, threadId: `t-${id}` })),
++        messagesAdded: ids.map((id) => ({ message: { id, threadId: `t-${id}`, labelIds: ["INBOX", "UNREAD"] } })),
++      },
++    ];
++    if (index + 1 < this.pages.length) body.nextPageToken = `g${index + 1}`;
++    return Response.json(body);
++  }
++}
++
++describe("a long history page is read once, across invocations (#194)", () => {
++  const MIN = 60_000;
++  const FETCH = "gmail.fetch_message_by_message_id";
++  const LIST = "gmail.list_history";
++
++  const newsletter = (n: number): FixtureMessage => ({ from: "Digest <news@example.com>", subject: `Weekly digest ${n}` });
++  const deploy = (n: number): FixtureMessage => failed(`Deployment failed for build ${n}`);
++
++  /** A seeded rig (cursor at history 1000) whose mailbox then receives `messages`; `layout` gives the pages from the ids. */
++  async function pagedRig(messages: FixtureMessage[], layout: (ids: string[]) => string[][] = (ids) => [ids]) {
++    const mailbox = new OneRecordPagesMailbox({ prefix: "m0" });
++    const r = rig(["work"], { mailboxes: { work: mailbox } });
++    await seed(r);
++    const ids = messages.map((message) => mailbox.deliver(message));
++    mailbox.pages = layout(ids);
++    return { r, mailbox, ids };
++  }
++
++  const fetchedIn = (r: Rig, from: number) => r.runner.calls.slice(from).filter((call) => call.actionId === FETCH).map((call) => call.input.messageId as string);
++
++  /** One invocation a minute after the last; returns the ids it fetched and the number of list_history runs it made. */
++  async function invoke(r: Rig): Promise<{ fetched: string[]; lists: number }> {
++    const before = r.runner.calls.length;
++    r.clock.now += MIN;
++    await r.run();
++    return { fetched: fetchedIn(r, before), lists: r.runner.calls.slice(before).filter((call) => call.actionId === LIST).length };
++  }
++
++  const idsFor = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => `m0-${String(from + index + 1).padStart(4, "0")}`);
++
++  describe("A1: one record with 25 unmatched messages", () => {
++    it("the cursor reaches the page's historyId within 2 invocations and each of the 25 messages is fetched exactly once", async () => {
++      const { r, ids } = await pagedRig(Array.from({ length: 25 }, (_, index) => newsletter(index)));
++      expect(ids).toEqual(idsFor(0, 25));
++
++      const all: string[] = [];
++      for (let invocation = 0; invocation < 2; invocation += 1) all.push(...(await invoke(r)).fetched);
++
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1025", page_token: null, page_done: null, catch_up: 0 });
++      expect(all).toEqual(ids);
++      expect(await itemsOf(r)).toHaveLength(0);
++    });
++
++    it("after it advanced, a further invocation fetches nothing", async () => {
++      const { r } = await pagedRig(Array.from({ length: 25 }, (_, index) => newsletter(index)));
++      await invoke(r);
++      await invoke(r);
++      expect((await invoke(r)).fetched).toEqual([]);
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1025", page_token: null, page_done: null });
++    });
++
++    it("a page with more than twice what one invocation can fetch takes as many invocations as it needs, still one fetch per message", async () => {
++      const { r, ids } = await pagedRig(Array.from({ length: 40 }, (_, index) => newsletter(index)));
++      const all: string[] = [];
++      for (let invocation = 0; invocation < 5 && (await cursorOf(r))!.history_id !== "1040"; invocation += 1) {
++        all.push(...(await invoke(r)).fetched);
++      }
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1040", page_token: null, page_done: null });
++      expect(all).toEqual(ids);
++    });
++  });
++
++  describe("A2: some messages match rules", () => {
++    it("each matching message is stored exactly once and each message is fetched once", async () => {
++      const matching = new Set([1, 9, 15, 19, 23]);
++      const { r, ids } = await pagedRig(Array.from({ length: 25 }, (_, index) => (matching.has(index) ? deploy(index) : newsletter(index))));
++
++      const all: string[] = [];
++      for (let invocation = 0; invocation < 2; invocation += 1) all.push(...(await invoke(r)).fetched);
++
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1025", page_token: null, page_done: null });
++      expect(all).toEqual(ids);
++      const rows = await itemsOf(r);
++      expect(rows.map((row) => row.gmail_message_id).sort()).toEqual([...matching].map((index) => ids[index]!).sort());
++      expect(rows.every((row) => row.occurrences === 1 && row.category === "deploy_failed")).toBe(true);
++    });
++  });
++
++  describe("A3: what the pause writes and where the next invocation starts", () => {
++    it("the cursor keeps its page_token, records the last message fetched in page_done, and the next invocation starts right after it", async () => {
++      const { r, ids } = await pagedRig(Array.from({ length: 25 }, (_, index) => newsletter(index)));
++
++      const first = await invoke(r);
++
++      // One list, one re-list sized to the budget, then 13 fetches before the 15-run cap.
++      expect(first.fetched).toEqual(idsFor(0, 13));
++      const row = (await cursorOf(r))!;
++      expect(row).toMatchObject({
++        history_id: "1000",
++        page_token: null,
++        page_done: "m0-0013",
++        catch_up: 1,
++        last_run_at: iso(r.clock.now),
++        last_success_at: iso(r.clock.now),
++      });
++
++      const second = await invoke(r);
++
++      expect(second.fetched[0]).toBe("m0-0014");
++      expect(second.fetched).toEqual(idsFor(13, 25));
++      // The 12 that are left fit in the budget, so the page is not listed a second time to shrink it.
++      expect(second.lists).toBe(1);
++      expect(ids).toHaveLength(25);
++    });
++
++    it("page_done holds a message id and nothing else", async () => {
++      const { r } = await pagedRig(Array.from({ length: 25 }, (_, index) => newsletter(index)));
++      await invoke(r);
++      const row = (await cursorOf(r))!;
++      expect(String(row.page_done)).toMatch(/^m0-\d{4}$/);
++      expect(JSON.stringify(row)).not.toMatch(/Weekly digest|example\.com|private text/);
++    });
++  });
++
++  describe("A4: page_done that is not on the page", () => {
++    it("is ignored: the whole page is processed and the cursor finishes", async () => {
++      const { r, ids } = await pagedRig(Array.from({ length: 5 }, (_, index) => newsletter(index)));
++      await r.db.prepare("update email_watch_cursors set page_done = 'm0-9999' where connection_name = 'work'").run();
++
++      const run = await invoke(r);
++
++      expect(run.fetched).toEqual(ids);
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1005", page_token: null, page_done: null });
++    });
++
++    it("when the page changed between invocations, the new page is read from its start", async () => {
++      const { r, mailbox } = await pagedRig(Array.from({ length: 25 }, (_, index) => newsletter(index)));
++      await invoke(r);
++      expect((await cursorOf(r))!.page_done).toBe("m0-0013");
++      // Same cursor, different content: ids 20..25 only, which does not include m0-0013.
++      mailbox.pages = [idsFor(19, 25)];
++
++      const second = await invoke(r);
++
++      expect(second.fetched).toEqual(idsFor(19, 25));
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1025", page_token: null, page_done: null });
++    });
++  });
++
++  describe("A5: moving to another page or finishing clears page_done", () => {
++    it("two pages of 25 and 20: each pause writes its own page and place, and the last invocation leaves page_token and page_done null", async () => {
++      const { r, ids } = await pagedRig(
++        [...Array.from({ length: 25 }, (_, index) => newsletter(index)), ...Array.from({ length: 20 }, (_, index) => newsletter(100 + index))],
++        (all) => [all.slice(0, 25), all.slice(25)],
++      );
++      expect(ids).toHaveLength(45);
++
++      // 1: page one, 13 messages, pause on page one.
++      expect((await invoke(r)).fetched).toEqual(idsFor(0, 13));
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1000", page_token: null, page_done: "m0-0013" });
++
++      // 2: the other 12 of page one, then only one run is left: it moves to page two and pauses before fetching anything.
++      expect((await invoke(r)).fetched).toEqual(idsFor(13, 25));
++      const moved = (await cursorOf(r))!;
++      expect(moved).toMatchObject({ history_id: "1000", page_token: "g1", page_done: null, catch_up: 1 });
++
++      // 3: page two, 13 messages, a pause on page two with its own page_done.
++      expect((await invoke(r)).fetched).toEqual(idsFor(25, 38));
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1000", page_token: "g1", page_done: "m0-0038" });
++
++      // 4: the other 7, then done.
++      expect((await invoke(r)).fetched).toEqual(idsFor(38, 45));
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1045", page_token: null, page_done: null, catch_up: 0 });
++      expect(await itemsOf(r)).toHaveLength(0);
++    });
++
++    it("a message id that appears on both pages is not skipped on the second page: page_done applies only to the page at the cursor's page_token", async () => {
++      // Page one: 16 messages. Page two: the id that page one's pause left in page_done, then three more.
++      const { r, ids } = await pagedRig(
++        Array.from({ length: 19 }, (_, index) => newsletter(index)),
++        (all) => [all.slice(0, 16), [all[12]!, ...all.slice(16)]],
++      );
++
++      expect((await invoke(r)).fetched).toEqual(idsFor(0, 13));
++      expect((await cursorOf(r))!.page_done).toBe("m0-0013");
++
++      const second = await invoke(r);
++
++      expect(second.fetched).toEqual([ids[13], ids[14], ids[15], ids[12], ids[16], ids[17], ids[18]]);
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1019", page_token: null, page_done: null });
++    });
++  });
++
++  describe("A6: a message that is permanently gone counts as finished", () => {
++    it("a 404 on the last message before the pause: page_done is that message and it is not fetched again", async () => {
++      const { r, mailbox, ids } = await pagedRig(Array.from({ length: 25 }, (_, index) => newsletter(index)));
++      mailbox.failWith("message:m0-0013", 404);
++
++      const first = await invoke(r);
++      expect(first.fetched).toEqual(idsFor(0, 13));
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1000", page_done: "m0-0013" });
++
++      const second = await invoke(r);
++
++      expect(second.fetched).toEqual(idsFor(13, 25));
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1025", page_token: null, page_done: null });
++      expect([...first.fetched, ...second.fetched]).toEqual(ids);
++    });
++
++    it("a 404 in the middle of the page is skipped once, and the page still completes in 2 invocations", async () => {
++      const { r, mailbox, ids } = await pagedRig(Array.from({ length: 25 }, (_, index) => newsletter(index)));
++      mailbox.failWith("message:m0-0006", 404);
++
++      const all = [...(await invoke(r)).fetched, ...(await invoke(r)).fetched];
++
++      expect(all).toEqual(ids);
++      expect(all.filter((id) => id === "m0-0006")).toHaveLength(1);
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1025", page_token: null, page_done: null });
++    });
++  });
++
++  describe("the rest of the cursor's life leaves page_done alone, or clears it with the row", () => {
++    it("a new cursor and a started stub have page_done null", async () => {
++      const first = rig(["work"]);
++      await first.run();
++      expect(await cursorOf(first)).toMatchObject({ history_id: "1000", page_done: null });
++
++      const stubbed = rig(["work"]);
++      stubbed.mailboxes.work!.failWith("profile", 500);
++      await stubbed.run();
++      expect(await cursorOf(stubbed)).toMatchObject({ history_id: "", page_done: null });
++      stubbed.mailboxes.work!.clearFailures();
++      stubbed.clock.now += MIN;
++      await stubbed.run();
++      expect(await cursorOf(stubbed)).toMatchObject({ history_id: "1000", page_done: null });
++    });
++
++    it("an expired cursor is reset with page_done null", async () => {
++      const r = rig();
++      await seed(r);
++      r.mailboxes.work!.deliver(newsletter(1));
++      await r.db.prepare("update email_watch_cursors set page_token = 'p20', page_done = 'm0-0001' where connection_name = 'work'").run();
++      r.mailboxes.work!.expireHistory();
++
++      await invoke(r);
++
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1001", page_token: null, page_done: null, catch_up: 0 });
++    });
++
++    it("a connection whose name now points at another account starts over with page_done null", async () => {
++      const r = rig();
++      await seed(r);
++      await r.db.prepare("update email_watch_cursors set page_done = 'm0-0001' where connection_name = 'work'").run();
++      r.runner.resolved.work = "f".repeat(64);
++
++      await invoke(r);
++
++      expect(await cursorOf(r)).toMatchObject({ connection_id: "f".repeat(64), page_done: null });
++    });
++
++    it("an abort on a failed list leaves page_done as it was", async () => {
++      const r = rig();
++      await seed(r);
++      for (let index = 0; index < 3; index += 1) r.mailboxes.work!.deliver(newsletter(index));
++      await r.db.prepare("update email_watch_cursors set page_done = 'm0-0002' where connection_name = 'work'").run();
++      r.mailboxes.work!.failWith("history", 500);
++
++      await invoke(r);
++
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1000", page_done: "m0-0002", catch_up: 0 });
++    });
++
++    it("an abort on a message that is not a permanent failure, after others were finished, leaves page_done as it was", async () => {
++      const r = rig();
++      await seed(r);
++      for (let index = 0; index < 4; index += 1) r.mailboxes.work!.deliver(newsletter(index));
++      await r.db.prepare("update email_watch_cursors set page_done = 'm0-0001' where connection_name = 'work'").run();
++      r.mailboxes.work!.failWith("message:m0-0003", 500);
++
++      const run = await invoke(r);
++
++      expect(run.fetched).toEqual(["m0-0002", "m0-0003"]);
++      expect(await cursorOf(r)).toMatchObject({ history_id: "1000", page_done: "m0-0001", catch_up: 0 });
++    });
++
++    it("a no-progress pause (nothing fetched, same page) changes only catch_up, so page_done is kept", async () => {
++      // n01..n09 idle cost 4 each = 36; n10 is reached with 4 units: it can list but not fetch.
++      const names = Array.from({ length: 10 }, (_, index) => `n${String(index + 1).padStart(2, "0")}`);
++      const r = rig(names);
++      for (const [index, name] of names.entries()) {
++        const at = iso(T0 - (10 - index) * MIN);
++        await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++      }
++      for (let index = 0; index < 3; index += 1) r.mailboxes.n10!.deliver(newsletter(index));
++      await r.db
++        .prepare("update email_watch_cursors set connection_id = ?, page_done = 'm9-0001' where connection_name = 'n10'")
++        .bind(r.runner.fingerprintOf("n10"))
++        .run();
++      const before = (await cursorOf(r, "n10"))!;
++      expect(before).toMatchObject({ page_token: null, page_done: "m9-0001" });
++
++      await invoke(r);
++
++      expect(r.runner.calls.filter((call) => call.connectionName === "n10").map((call) => call.actionId)).toEqual([LIST]);
++      expect(await cursorOf(r, "n10")).toEqual({ ...before, catch_up: 1 });
++    });
++  });
++});
+diff --git a/src/server/storage/postgres/runtime-store.test.ts b/src/server/storage/postgres/runtime-store.test.ts
+index 2df557ff..a8db84fc 100644
+--- a/src/server/storage/postgres/runtime-store.test.ts
++++ b/src/server/storage/postgres/runtime-store.test.ts
+@@ -170,6 +170,7 @@ describe("PostgreSQL migrations with PGlite", () => {
+           { name: "0021_email_watch_drop_connection_index.sql" },
+           { name: "0022_email_watch_cursor_state.sql" },
+           { name: "0023_email_watch_cursor_created_at.sql" },
++          { name: "0024_email_watch_page_progress.sql" },
+         ],
+       });
+ 
+@@ -358,6 +359,7 @@ describe("PostgreSQL migrations with a custom migration source", () => {
+           { name: "0021_email_watch_drop_connection_index.sql" },
+           { name: "0022_email_watch_cursor_state.sql" },
+           { name: "0023_email_watch_cursor_created_at.sql" },
++          { name: "0024_email_watch_page_progress.sql" },
+           { name: "9998_custom.sql" },
+         ],
+       });
+@@ -925,7 +927,7 @@ describe("PostgreSQL email watch cursor created_at (patch 0016, #125)", () => {
+ 
+       await migratePostgresDatabase({ pool });
+       await expect(migratePostgresDatabase({ pool })).resolves.toBeUndefined();
+-      expect((await pool.query("select name from runtime_migrations order by name")).rows.map((row: { name: string }) => row.name).slice(-2)).toEqual([PREVIOUS, NAME]);
++      expect((await pool.query("select name from runtime_migrations order by name")).rows.map((row: { name: string }) => row.name).slice(-3, -1)).toEqual([PREVIOUS, NAME]);
+       await expect(assertPostgresSchemaReady(pool)).resolves.toBeUndefined();
+ 
+       expect(
+diff --git a/src/server/storage/sqlite/runtime-store.test.ts b/src/server/storage/sqlite/runtime-store.test.ts
+index 2489be5c..de18a8ba 100644
+--- a/src/server/storage/sqlite/runtime-store.test.ts
++++ b/src/server/storage/sqlite/runtime-store.test.ts
+@@ -66,6 +66,7 @@ describe("SqliteRuntimeDatabase", () => {
+       "0021_email_watch_drop_connection_index.sql",
+       "0022_email_watch_cursor_state.sql",
+       "0023_email_watch_cursor_created_at.sql",
++      "0024_email_watch_page_progress.sql",
+     ];
+     expect(entries.filter((entry) => entry.message === "sqlite migration started")).toEqual(
+       migrations.map((migration) => ({ fields: { migration }, message: "sqlite migration started" })),
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 18:20:28 -0300
+Subject: [PATCH 2/6] fix(email-watch): remember progress inside a history page
+ (#194)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/watcher.ts | 87 +++++++++++++++++++++----------
+ 1 file changed, 60 insertions(+), 27 deletions(-)
+
+diff --git a/src/server/email-watch/watcher.ts b/src/server/email-watch/watcher.ts
+index 4ae919c1..15e5d8c5 100644
+--- a/src/server/email-watch/watcher.ts
++++ b/src/server/email-watch/watcher.ts
+@@ -44,6 +44,8 @@ interface Cursor {
+   connectionName: string;
+   historyId: string;
+   pageToken: string | null;
++  /** The last message on the page at pageToken that was finished with (a message id, nothing else); null if none. */
++  pageDone: string | null;
+   lastRunAt: string;
+   catchUp: boolean;
+   /** Last poll that read Gmail successfully; null on a row older than migration 0022 that was never backfilled. */
+@@ -60,6 +62,7 @@ interface CursorRow {
+   connection_name: string;
+   history_id: string;
+   page_token: string | null;
++  page_done: string | null;
+   last_run_at: string;
+   catch_up: number;
+   last_success_at: string | null;
+@@ -114,6 +117,10 @@ function spend(budget: Budget, units: number, runs: number): void {
+ 
+ interface PageCounts {
+   fetched: number;
++  /** Messages finished with on the page being read: fetched, or skipped as a permanent failure. */
++  finished: number;
++  /** The last message finished with on the page being read; null at the start of every page. */
++  pageDone: string | null;
+   stored: number;
+   merged: number;
+ }
+@@ -193,7 +200,7 @@ export class EmailWatcher {
+       await this.startConnection(name, budget, resolved.connectionId, cursor);
+       return;
+     }
+-    const counts: PageCounts = { fetched: 0, stored: 0, merged: 0 };
++    const counts: PageCounts = { fetched: 0, finished: 0, pageDone: null, stored: 0, merged: 0 };
+     let step: PollStep = { state: "list_page", pageToken: cursor.pageToken };
+     while (step.state === "list_page") {
+       step = await this.processPage(name, cursor, step.pageToken, budget, counts);
+@@ -201,7 +208,7 @@ export class EmailWatcher {
+     await this.settle(name, cursor, step, budget, counts);
+     if (counts.fetched > 0) {
+       this.logger.info(
+-        { connectionName: name, ...counts, unmatched: counts.fetched - counts.stored - counts.merged },
++        { connectionName: name, fetched: counts.fetched, stored: counts.stored, merged: counts.merged, unmatched: counts.fetched - counts.stored - counts.merged },
+         "email watch checked a connection",
+       );
+     }
+@@ -342,7 +349,9 @@ export class EmailWatcher {
+       return list.status === 404 ? { state: "reset_expired" } : { state: "abort", code: list.code };
+     }
+ 
+-    let messages = await this.unseen(name, list.output.history);
++    // A page that was paused part-way resumes after the last message it finished with (its own page only).
++    const doneId = pageToken === cursor.pageToken ? cursor.pageDone : null;
++    let messages = await this.unseen(name, list.output.history, doneId);
+     if (messages.length > budget.remaining) {
+       // The page holds more new messages than the budget can fetch. Read it again with a page the budget can
+       // finish (one run for the list, one per message), so it completes however many of its messages are kept.
+@@ -352,7 +361,7 @@ export class EmailWatcher {
+       if (list.kind === "failed") {
+         return list.status === 404 ? { state: "reset_expired" } : { state: "abort", code: list.code };
+       }
+-      messages = await this.unseen(name, list.output.history);
++      messages = await this.unseen(name, list.output.history, doneId);
+     }
+ 
+     for (const message of messages) {
+@@ -364,17 +373,24 @@ export class EmailWatcher {
+       if (fetched.kind === "no_budget") return { state: "pause", pageToken };
+       if (fetched.kind === "failed") {
+         // A message that is gone, or that Gmail will never serve, is skipped; anything else stops this connection.
+-        if (isPermanentMessageFailure(fetched.status)) continue;
+-        return { state: "abort", code: fetched.code };
++        if (!isPermanentMessageFailure(fetched.status)) return { state: "abort", code: fetched.code };
++      } else {
++        counts.fetched += 1;
++        const outcome = await this.keepIfNeedsAction(name, fetched.output);
++        if (outcome === "stored") counts.stored += 1;
++        if (outcome === "merged") counts.merged += 1;
+       }
+-      counts.fetched += 1;
+-      const outcome = await this.keepIfNeedsAction(name, fetched.output);
+-      if (outcome === "stored") counts.stored += 1;
+-      if (outcome === "merged") counts.merged += 1;
++      counts.finished += 1;
++      counts.pageDone = message.id;
+     }
+ 
+     const next = readString(list.output.nextPageToken);
+-    if (next) return { state: "list_page", pageToken: next };
++    if (next) {
++      // Moving on: nothing is finished yet on the next page.
++      counts.finished = 0;
++      counts.pageDone = null;
++      return { state: "list_page", pageToken: next };
++    }
+     return { state: "finish", historyId: readString(list.output.historyId) ?? cursor.historyId };
+   }
+ 
+@@ -395,10 +411,18 @@ export class EmailWatcher {
+     return this.callGmail(budget, name, WATCH_ACTION_IDS.listHistory, input);
+   }
+ 
+-  /** The messages on a history page that are not already stored, so a page that is read again is not fetched again. */
+-  private async unseen(name: string, history: unknown): Promise<HistoryMessage[]> {
++  /**
++   * The messages on a history page that are not already stored, so a page that is read again is not fetched again.
++   * When doneId is on the page, it and every message before it are dropped too: they were finished with (fetched
++   * and unmatched, say, which is not stored). History is append-only, so a prefix is the same at any page size. An
++   * id that is not on the page means the page changed, and the whole page is read.
++   */
++  private async unseen(name: string, history: unknown, doneId: string | null): Promise<HistoryMessage[]> {
+     const messages: HistoryMessage[] = [];
+-    for (const message of addedMessages(history)) {
++    let added = addedMessages(history);
++    const doneAt = doneId === null ? -1 : added.findIndex((message) => message.id === doneId);
++    if (doneAt >= 0) added = added.slice(doneAt + 1);
++    for (const message of added) {
+       if (!(await this.isStored(name, message.id))) messages.push(message);
+     }
+     return messages;
+@@ -407,17 +431,23 @@ export class EmailWatcher {
+   private async settle(name: string, cursor: Cursor, step: PollStep, budget: Budget, counts: PageCounts): Promise<void> {
+     switch (step.state) {
+       case "finish":
+-        await this.moveCursor(cursor, { historyId: step.historyId, pageToken: null, catchUp: false });
++        await this.moveCursor(cursor, { historyId: step.historyId, pageToken: null, pageDone: null, catchUp: false });
+         return;
+       case "pause":
+-        // A pause that fetched nothing and stayed on the same page made no progress. It keeps its place in the order
+-        // (last_run_at untouched) and is only marked for catch-up, so a connection behind idle ones is not bumped to
+-        // the tail every run and never reaches its mail.
+-        if (counts.fetched === 0 && step.pageToken === cursor.pageToken) {
++        // A pause that finished no message on this page and stayed on the same page made no progress (a message
++        // skipped as a permanent failure is finished). It keeps its place in the order (last_run_at untouched) and
++        // is only marked for catch-up, so a connection behind idle ones is not bumped to the tail every run and
++        // never reaches its mail. Otherwise the page and the last message finished on it are remembered.
++        if (counts.finished === 0 && step.pageToken === cursor.pageToken) {
+           await this.markCatchUp(cursor);
+           return;
+         }
+-        await this.moveCursor(cursor, { historyId: cursor.historyId, pageToken: step.pageToken, catchUp: true });
++        await this.moveCursor(cursor, {
++          historyId: cursor.historyId,
++          pageToken: step.pageToken,
++          pageDone: counts.pageDone,
++          catchUp: true,
++        });
+         return;
+       case "abort":
+         await this.abort(name, cursor, step.code);
+@@ -444,7 +474,7 @@ export class EmailWatcher {
+       return;
+     }
+     // Only the invocation that moves the cursor leaves the gap item. The window starts at the last successful read.
+-    const moved = await this.moveCursor(cursor, { historyId, pageToken: null, catchUp: false });
++    const moved = await this.moveCursor(cursor, { historyId, pageToken: null, pageDone: null, catchUp: false });
+     if (moved) await this.insertGapItem(name, cursor.lastSuccessAt ?? cursor.lastRunAt);
+     this.logger.warn({ connectionName: name }, "email watch cursor expired and was reset");
+   }
+@@ -581,31 +611,33 @@ export class EmailWatcher {
+   /** Sets catch_up only, if the cursor is still where this invocation read it. Leaves the run and success times. */
+   private async markCatchUp(old: Cursor): Promise<void> {
+     await this.database
+-      .prepare("update email_watch_cursors set catch_up = 1 where connection_name = ? and history_id = ? and page_token is ?")
+-      .bind(old.connectionName, old.historyId, old.pageToken)
++      .prepare("update email_watch_cursors set catch_up = 1 where connection_name = ? and history_id = ? and page_token is ? and page_done is ?")
++      .bind(old.connectionName, old.historyId, old.pageToken, old.pageDone)
+       .run();
+   }
+ 
+   /** Compare-and-set on the cursor as this invocation read it, so a slower overlapping invocation changes nothing. */
+   private async moveCursor(
+     old: Cursor,
+-    next: { historyId: string; pageToken: string | null; catchUp: boolean },
++    next: { historyId: string; pageToken: string | null; pageDone: string | null; catchUp: boolean },
+   ): Promise<boolean> {
+     const result = await this.database
+       .prepare(
+-        `update email_watch_cursors set history_id = ?, page_token = ?, last_run_at = ?, catch_up = ?,
++        `update email_watch_cursors set history_id = ?, page_token = ?, page_done = ?, last_run_at = ?, catch_up = ?,
+            last_success_at = ?, failing_notice_at = null
+-         where connection_name = ? and history_id = ? and page_token is ?`,
++         where connection_name = ? and history_id = ? and page_token is ? and page_done is ?`,
+       )
+       .bind(
+         next.historyId,
+         next.pageToken,
++        next.pageDone,
+         this.nowIso(),
+         next.catchUp ? 1 : 0,
+         this.nowIso(),
+         old.connectionName,
+         old.historyId,
+         old.pageToken,
++        old.pageDone,
+       )
+       .run();
+     return (result.meta.changes ?? 0) > 0;
+@@ -753,7 +785,7 @@ export async function hasCatchUp(database: D1DatabaseBinding, connections: reado
+ async function loadCursors(database: D1DatabaseBinding): Promise<Map<string, Cursor>> {
+   const { results } = await database
+     .prepare(
+-      `select connection_name, history_id, page_token, last_run_at, catch_up, last_success_at, failing_notice_at, connection_id, created_at
++      `select connection_name, history_id, page_token, page_done, last_run_at, catch_up, last_success_at, failing_notice_at, connection_id, created_at
+        from email_watch_cursors`,
+     )
+     .all<CursorRow>();
+@@ -764,6 +796,7 @@ async function loadCursors(database: D1DatabaseBinding): Promise<Map<string, Cur
+         connectionName: row.connection_name,
+         historyId: row.history_id,
+         pageToken: row.page_token,
++        pageDone: row.page_done,
+         lastRunAt: row.last_run_at,
+         catchUp: row.catch_up === 1,
+         lastSuccessAt: row.last_success_at,
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 18:44:39 -0300
+Subject: [PATCH 3/6] test: #194 review round 2
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/watcher.test.ts | 182 +++++++++++++++++++++++++
+ 1 file changed, 182 insertions(+)
+
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index bdc7159c..b5c1bfdd 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -4479,3 +4479,185 @@ describe("a long history page is read once, across invocations (#194)", () => {
+     });
+   });
+ });
++
++// #194 review round 2.
++
++/**
++ * A mailbox whose history is a list of records, each carrying several messagesAdded, paged like Gmail: a page is
++ * `maxResults` RECORDS starting at the record the page token names (`r<offset>`; none = 0), so the same token read with
++ * a smaller maxResults gives a shorter prefix of the same page. `records[i]` is the ids in record i.
++ */
++class RecordPagesMailbox extends FakeMailbox {
++  records: string[][] = [];
++
++  override rest(pathname: string, params: URLSearchParams): Response {
++    if (pathname !== "/history" || this.records.length === 0) return super.rest(pathname, params);
++    this.requests.push({ kind: "history", params });
++    const body: Record<string, unknown> = { historyId: this.historyId };
++    if (Number(params.get("startHistoryId")) >= Number(this.historyId)) return Response.json(body);
++    const offset = params.get("pageToken") ? Number(params.get("pageToken")!.slice(1)) : 0;
++    const size = Math.min(Number(params.get("maxResults") ?? 100), this.maxPageSize ?? Infinity);
++    const page = this.records.slice(offset, offset + size);
++    body.history = page.map((ids, index) => ({
++      id: String(1001 + offset + index),
++      messages: ids.map((id) => ({ id, threadId: `t-${id}` })),
++      messagesAdded: ids.map((id) => ({ message: { id, threadId: `t-${id}`, labelIds: ["INBOX", "UNREAD"] } })),
++    }));
++    if (offset + size < this.records.length) body.nextPageToken = `r${offset + size}`;
++    return Response.json(body);
++  }
++}
++
++describe("a long history page is read once, across invocations (#194, review round 2)", () => {
++  const MIN = 60_000;
++  const FETCH = "gmail.fetch_message_by_message_id";
++  const LIST = "gmail.list_history";
++  const digest = (n: number): FixtureMessage => ({ from: "Digest <news@example.com>", subject: `Weekly digest ${n}` });
++  const idsOf = (prefix: string, from: number, to: number) =>
++    Array.from({ length: to - from }, (_, index) => `${prefix}-${String(from + index + 1).padStart(4, "0")}`);
++
++  async function setOrder(r: Rig, oldestFirst: string[]) {
++    for (const [index, name] of oldestFirst.entries()) {
++      await r.db
++        .prepare("update email_watch_cursors set last_run_at = ? where connection_name = ?")
++        .bind(iso(T0 - (oldestFirst.length - index) * 1000), name)
++        .run();
++    }
++  }
++
++  describe("R1: the done position is decided from the full listing, not from a shorter re-listing", () => {
++    /**
++     * A page of 10 records of 4 messages, read with a large budget and then a small one, then to the end.
++     * Returns what each invocation fetched for "work".
++     */
++    async function largeThenSmall() {
++      const work = new RecordPagesMailbox({ prefix: "m0" });
++      const busy = new FakeMailbox({ prefix: "b" });
++      const r = rig(["busy", "work"], { mailboxes: { busy, work } });
++      await seed(r);
++      const ids = Array.from({ length: 40 }, (_, index) => work.deliver(digest(index)));
++      work.records = Array.from({ length: 10 }, (_, index) => ids.slice(index * 4, index * 4 + 4));
++      const invocations: string[][] = [];
++      const invoke = async (oldestFirst: string[]) => {
++        await setOrder(r, oldestFirst);
++        const mark = r.runner.calls.length;
++        r.clock.now += MIN;
++        await r.run();
++        invocations.push(
++          r.runner.calls.slice(mark).filter((call) => call.actionId === FETCH && call.connectionName === "work").map((call) => call.input.messageId as string),
++        );
++      };
++
++      // Invocation 1: work goes first with the whole budget: list, re-list, 13 fetches. Done = the 13th message,
++      // the first of record index 3.
++      await invoke(["work", "busy"]);
++      expect(invocations[0]).toEqual(idsOf("m0", 0, 13));
++      expect(await cursorOf(r, "work")).toMatchObject({ history_id: "1000", page_token: null, page_done: "m0-0013" });
++
++      // Invocation 2: busy goes first and spends 10 of the 15 runs (1 list + 9 fetches). Work lists the page in
++      // full (it holds the done id), then has 4 runs: the page is read again with 3 records, which ends before the
++      // done id. Those 3 records (messages 1 to 12) are already finished with.
++      for (let index = 0; index < 9; index += 1) busy.deliver(digest(100 + index));
++      await invoke(["busy", "work"]);
++
++      // Then work alone until it is through (bounded).
++      for (let invocation = 0; invocation < 8 && (await cursorOf(r, "work"))!.history_id !== "1040"; invocation += 1) {
++        await invoke(["work", "busy"]);
++      }
++      return { r, ids, invocations };
++    }
++
++    it("the short page that ends before the done message is not read again from its start, and the cursor advances", async () => {
++      const { r, ids, invocations } = await largeThenSmall();
++
++      expect(invocations[1]!.filter((id) => idsOf("m0", 0, 12).includes(id))).toEqual([]);
++      expect(await cursorOf(r, "work")).toMatchObject({ history_id: "1040", page_token: null, page_done: null });
++      expect([...new Set(invocations.flat())].sort()).toEqual(ids);
++    });
++
++    it("no message is fetched twice, the done message included", async () => {
++      const { invocations } = await largeThenSmall();
++
++      const all = invocations.flat();
++      expect(all.filter((id, index) => all.indexOf(id) !== index)).toEqual([]);
++    });
++  });
++
++  describe("R2: a slower overlapping invocation cannot overwrite page_done a faster one wrote", () => {
++    it("both load the cursor with page_done D1; one pauses writing D2; the other's pause then changes nothing", async () => {
++      const mailbox = new OneRecordPagesMailbox({ prefix: "m0" });
++      const r = rig(["work"], { mailboxes: { work: mailbox } });
++      await seed(r);
++      const ids = Array.from({ length: 40 }, (_, index) => mailbox.deliver(digest(index)));
++      mailbox.pages = [ids];
++      // D1 = the 5th message; the cursor has no page token (page one).
++      await r.db.prepare("update email_watch_cursors set page_done = 'm0-0005' where connection_name = 'work'").run();
++
++      // A reads the cursor (D1), lists, and is held.
++      let reached!: () => void;
++      const reachedPromise = new Promise<void>((resolve) => (reached = resolve));
++      let release!: () => void;
++      const gate = new Promise<void>((resolve) => (release = resolve));
++      let held = false;
++      r.runner.afterRun = async (call) => {
++        if (call.actionId === LIST && !held) {
++          held = true;
++          reached();
++          await gate;
++        }
++      };
++      r.clock.now += MIN;
++      const slow = r.run();
++      await reachedPromise;
++
++      // B reads the same cursor (D1) and runs to its pause: it fetches the 13 messages after D1 and writes D2.
++      r.clock.now += MIN;
++      await secondWatcher(r).run();
++      const afterB = (await cursorOf(r))!;
++      expect(afterB).toMatchObject({ history_id: "1000", page_token: null, page_done: "m0-0018", catch_up: 1, last_run_at: iso(r.clock.now) });
++
++      // A resumes, fetches and reaches its own pause, a minute later by the clock. Its write is for a cursor that
++      // is no longer there (page_done is D2, not D1), so nothing changes.
++      r.clock.now += MIN;
++      release();
++      await slow;
++
++      expect(await cursorOf(r)).toEqual(afterB);
++    });
++  });
++
++  describe("R3: a pause that only skipped a permanent failure still made progress", () => {
++    it("nothing fetched, the one message finished was a 404: the cursor is moved (last_run_at stamped) and page_done is that message", async () => {
++      // n01..n08 idle cost 4 units each = 32; n09 has 4 units after its list (2 runs): one record of three messages
++      // does not fit, so it is read again with one record, one fetch is paid for, and the next has no budget.
++      const names = Array.from({ length: 9 }, (_, index) => `n${String(index + 1).padStart(2, "0")}`);
++      const work = new RecordPagesMailbox({ prefix: "w" });
++      const mailboxes: Record<string, FakeMailbox> = Object.fromEntries(
++        names.map((name, index) => [name, index === 8 ? work : new FakeMailbox({ prefix: `m${index}` })]),
++      );
++      const r = rig(names, { mailboxes });
++      for (const [index, name] of names.entries()) {
++        const at = iso(T0 - (names.length - index) * MIN);
++        await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++      }
++      const ids = [0, 1, 2].map((index) => work.deliver(digest(index)));
++      work.records = [ids];
++      work.failWith(`message:${ids[0]}`, 404);
++
++      r.clock.now += MIN;
++      const before = r.runner.calls.length;
++      await r.run();
++
++      expect(r.runner.calls.slice(before).filter((call) => call.connectionName === "n09").map((call) => call.actionId)).toEqual([LIST, LIST, FETCH]);
++      expect(await cursorOf(r, "n09")).toMatchObject({
++        history_id: "1000",
++        page_token: null,
++        page_done: ids[0],
++        catch_up: 1,
++        last_run_at: iso(r.clock.now),
++        last_success_at: iso(r.clock.now),
++      });
++      expect(await itemsOf(r, "connection_name = 'n09'")).toHaveLength(0);
++    });
++  });
++});
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 18:51:28 -0300
+Subject: [PATCH 4/6] fix(email-watch): page progress survives a smaller
+ re-list (#194)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/watcher.ts | 58 ++++++++++++++++++++++---------
+ 1 file changed, 42 insertions(+), 16 deletions(-)
+
+diff --git a/src/server/email-watch/watcher.ts b/src/server/email-watch/watcher.ts
+index 15e5d8c5..d2607c5c 100644
+--- a/src/server/email-watch/watcher.ts
++++ b/src/server/email-watch/watcher.ts
+@@ -121,6 +121,12 @@ interface PageCounts {
+   finished: number;
+   /** The last message finished with on the page being read; null at the start of every page. */
+   pageDone: string | null;
++  /**
++   * A message id the poll still has to skip up to: the cursor's page_done at first, carried to the following pages
++   * while a shorter re-listing ended before it. Null once it is passed, or when it is not on the page it was looked
++   * for on (the page changed).
++   */
++  pending: string | null;
+   stored: number;
+   merged: number;
+ }
+@@ -200,7 +206,7 @@ export class EmailWatcher {
+       await this.startConnection(name, budget, resolved.connectionId, cursor);
+       return;
+     }
+-    const counts: PageCounts = { fetched: 0, finished: 0, pageDone: null, stored: 0, merged: 0 };
++    const counts: PageCounts = { fetched: 0, finished: 0, pageDone: null, pending: cursor.pageDone, stored: 0, merged: 0 };
+     let step: PollStep = { state: "list_page", pageToken: cursor.pageToken };
+     while (step.state === "list_page") {
+       step = await this.processPage(name, cursor, step.pageToken, budget, counts);
+@@ -208,7 +214,13 @@ export class EmailWatcher {
+     await this.settle(name, cursor, step, budget, counts);
+     if (counts.fetched > 0) {
+       this.logger.info(
+-        { connectionName: name, fetched: counts.fetched, stored: counts.stored, merged: counts.merged, unmatched: counts.fetched - counts.stored - counts.merged },
++        {
++          connectionName: name,
++          fetched: counts.fetched,
++          stored: counts.stored,
++          merged: counts.merged,
++          unmatched: counts.fetched - counts.stored - counts.merged,
++        },
+         "email watch checked a connection",
+       );
+     }
+@@ -306,7 +318,7 @@ export class EmailWatcher {
+       await this.database
+         .prepare(
+           `update email_watch_cursors set history_id = ?, page_token = null, last_run_at = ?, catch_up = 0,
+-             last_success_at = ?, failing_notice_at = null
++             last_success_at = ?, failing_notice_at = null, page_done = null
+            where connection_name = ? and history_id = '' and connection_id is ?`,
+         )
+         .bind(historyId, now, now, name, stub.connectionId)
+@@ -349,9 +361,13 @@ export class EmailWatcher {
+       return list.status === 404 ? { state: "reset_expired" } : { state: "abort", code: list.code };
+     }
+ 
+-    // A page that was paused part-way resumes after the last message it finished with (its own page only).
+-    const doneId = pageToken === cursor.pageToken ? cursor.pageDone : null;
+-    let messages = await this.unseen(name, list.output.history, doneId);
++    // A page that was paused part-way resumes after the message the cursor says it finished with. That position is
++    // decided from this full listing; a shorter re-listing below only reads a prefix of the same page.
++    const pending = counts.pending;
++    const full = afterDone(list.output.history, pending);
++    if (pending !== null && !full.found) counts.pending = null;
++    let messages = await this.unseen(name, full.messages);
++    let pastShortPage = false;
+     if (messages.length > budget.remaining) {
+       // The page holds more new messages than the budget can fetch. Read it again with a page the budget can
+       // finish (one run for the list, one per message), so it completes however many of its messages are kept.
+@@ -361,8 +377,13 @@ export class EmailWatcher {
+       if (list.kind === "failed") {
+         return list.status === 404 ? { state: "reset_expired" } : { state: "abort", code: list.code };
+       }
+-      messages = await this.unseen(name, list.output.history, doneId);
++      const short = afterDone(list.output.history, full.found ? pending : null);
++      // The done message is beyond the short page: all of it is finished with. Move on and keep looking for it.
++      pastShortPage = full.found && !short.found;
++      messages = pastShortPage ? [] : await this.unseen(name, short.messages);
+     }
++    // The done message is passed (or was never on this page): nothing is left to look for.
++    if (!pastShortPage) counts.pending = null;
+ 
+     for (const message of messages) {
+       const fetched = await this.callGmail(budget, name, WATCH_ACTION_IDS.fetchMessage, {
+@@ -412,16 +433,11 @@ export class EmailWatcher {
+   }
+ 
+   /**
+-   * The messages on a history page that are not already stored, so a page that is read again is not fetched again.
+-   * When doneId is on the page, it and every message before it are dropped too: they were finished with (fetched
+-   * and unmatched, say, which is not stored). History is append-only, so a prefix is the same at any page size. An
+-   * id that is not on the page means the page changed, and the whole page is read.
++   * The messages of a page that are not already stored, so a page that is read again is not fetched again. The ones
++   * finished with but not stored (fetched and unmatched, say) are dropped before this, by afterDone.
+    */
+-  private async unseen(name: string, history: unknown, doneId: string | null): Promise<HistoryMessage[]> {
++  private async unseen(name: string, added: HistoryMessage[]): Promise<HistoryMessage[]> {
+     const messages: HistoryMessage[] = [];
+-    let added = addedMessages(history);
+-    const doneAt = doneId === null ? -1 : added.findIndex((message) => message.id === doneId);
+-    if (doneAt >= 0) added = added.slice(doneAt + 1);
+     for (const message of added) {
+       if (!(await this.isStored(name, message.id))) messages.push(message);
+     }
+@@ -445,7 +461,7 @@ export class EmailWatcher {
+         await this.moveCursor(cursor, {
+           historyId: cursor.historyId,
+           pageToken: step.pageToken,
+-          pageDone: counts.pageDone,
++          pageDone: counts.pageDone ?? counts.pending,
+           catchUp: true,
+         });
+         return;
+@@ -808,6 +824,16 @@ async function loadCursors(database: D1DatabaseBinding): Promise<Map<string, Cur
+   );
+ }
+ 
++/**
++ * The messages on a history page after doneId (the page's messages, all of them when doneId is null or not on the
++ * page), and whether doneId was on the page. History is append-only, so a prefix is the same at any page size.
++ */
++function afterDone(history: unknown, doneId: string | null): { messages: HistoryMessage[]; found: boolean } {
++  const added = addedMessages(history);
++  const doneAt = doneId === null ? -1 : added.findIndex((message) => message.id === doneId);
++  return doneAt >= 0 ? { messages: added.slice(doneAt + 1), found: true } : { messages: added, found: false };
++}
++
+ /** Messages added to the inbox on a history page, once each, without drafts, sent mail, spam or trash. */
+ function addedMessages(history: unknown): HistoryMessage[] {
+   const seen = new Set<string>();
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 19:04:26 -0300
+Subject: [PATCH 5/6] test: #194 review round 3
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/watcher.test.ts | 148 ++++++++++++++++++++++++-
+ 1 file changed, 147 insertions(+), 1 deletion(-)
+
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index b5c1bfdd..5bca7d47 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -4489,6 +4489,8 @@ describe("a long history page is read once, across invocations (#194)", () => {
+  */
+ class RecordPagesMailbox extends FakeMailbox {
+   records: string[][] = [];
++  /** Labels the history lists for a message id, when not the default INBOX and UNREAD (round 3: a message gone to SPAM). */
++  labels: Record<string, string[]> = {};
+ 
+   override rest(pathname: string, params: URLSearchParams): Response {
+     if (pathname !== "/history" || this.records.length === 0) return super.rest(pathname, params);
+@@ -4501,7 +4503,7 @@ class RecordPagesMailbox extends FakeMailbox {
+     body.history = page.map((ids, index) => ({
+       id: String(1001 + offset + index),
+       messages: ids.map((id) => ({ id, threadId: `t-${id}` })),
+-      messagesAdded: ids.map((id) => ({ message: { id, threadId: `t-${id}`, labelIds: ["INBOX", "UNREAD"] } })),
++      messagesAdded: ids.map((id) => ({ message: { id, threadId: `t-${id}`, labelIds: this.labels[id] ?? ["INBOX", "UNREAD"] } })),
+     }));
+     if (offset + size < this.records.length) body.nextPageToken = `r${offset + size}`;
+     return Response.json(body);
+@@ -4661,3 +4663,147 @@ describe("a long history page is read once, across invocations (#194, review rou
+     });
+   });
+ });
++
++// #194 review round 3.
++describe("a long history page is read once, across invocations (#194, review round 3)", () => {
++  const MIN = 60_000;
++  const FETCH = "gmail.fetch_message_by_message_id";
++  const LIST = "gmail.list_history";
++  const digest = (n: number): FixtureMessage => ({ from: "Digest <news@example.com>", subject: `Weekly digest ${n}` });
++  const idsOf = (from: number, to: number) =>
++    Array.from({ length: to - from }, (_, index) => `m0-${String(from + index + 1).padStart(4, "0")}`);
++
++  async function setOrder(r: Rig, oldestFirst: string[]) {
++    for (const [index, name] of oldestFirst.entries()) {
++      await r.db
++        .prepare("update email_watch_cursors set last_run_at = ? where connection_name = ?")
++        .bind(iso(T0 - (oldestFirst.length - index) * 1000), name)
++        .run();
++    }
++  }
++
++  /** Runs one invocation a minute later and returns the ids it fetched for "work". */
++  async function invoke(r: Rig, oldestFirst: string[] = ["work"]): Promise<string[]> {
++    await setOrder(r, oldestFirst);
++    const mark = r.runner.calls.length;
++    r.clock.now += MIN;
++    await r.run();
++    return r.runner.calls.slice(mark).filter((call) => call.actionId === FETCH && call.connectionName === "work").map((call) => call.input.messageId as string);
++  }
++
++  /** After the next list_history of "work" is answered, runs `change` once (the page changes between two listings). */
++  function afterNextWorkList(r: Rig, change: () => void) {
++    let done = false;
++    r.runner.afterRun = async (call) => {
++      if (done || call.actionId !== LIST || call.connectionName !== "work") return;
++      done = true;
++      change();
++    };
++  }
++
++  describe("C1: the done message disappears from the shorter listing", () => {
++    const ways: [string, (mailbox: RecordPagesMailbox, ids: string[], done: string) => void][] = [
++      ["it now carries the SPAM label", (mailbox, _ids, done) => void (mailbox.labels[done] = ["SPAM"])],
++      ["its record is gone", (mailbox, ids, done) => void (mailbox.records = [ids.filter((id) => id !== done)])],
++    ];
++
++    it.each(ways)(
++      "%s: the page is read whole, every other message is fetched, and the cursor does not move past unread messages",
++      async (_label, change) => {
++        const work = new RecordPagesMailbox({ prefix: "m0" });
++        const r = rig(["work"], { mailboxes: { work } });
++        await seed(r);
++        const ids = Array.from({ length: 40 }, (_, index) => work.deliver(digest(index)));
++        work.records = [ids];
++
++        // Invocation 1: 13 messages, done = the 13th.
++        expect(await invoke(r)).toEqual(idsOf(0, 13));
++        expect(await cursorOf(r)).toMatchObject({ history_id: "1000", page_done: "m0-0013" });
++
++        // Invocation 2: the full listing has the done message and 27 after it, which do not fit, so the page is read
++        // again with a shorter size. In between, the done message drops out. That short page has no next page token.
++        afterNextWorkList(r, () => change(work, ids, "m0-0013"));
++        const second = await invoke(r);
++
++        // The done message is not on the short page, so the page is treated as changed and read from its start.
++        expect(await cursorOf(r)).toMatchObject({ history_id: "1000" });
++        expect(second[0]).toBe("m0-0001");
++
++        const all = [...idsOf(0, 13), ...second];
++        for (let invocation = 0; invocation < 8 && (await cursorOf(r))!.history_id !== "1040"; invocation += 1) {
++          all.push(...(await invoke(r)));
++        }
++
++        expect(await cursorOf(r)).toMatchObject({ history_id: "1040", page_token: null, page_done: null });
++        expect(ids.filter((id) => id !== "m0-0013" && !all.includes(id))).toEqual([]);
++      },
++    );
++  });
++
++  /** Large budget, then a small one (see round 2, R1): leaves the cursor in the middle of a page of 10 records of 4. */
++  async function carried() {
++    const work = new RecordPagesMailbox({ prefix: "m0" });
++    const busy = new FakeMailbox({ prefix: "b" });
++    const r = rig(["busy", "work"], { mailboxes: { busy, work } });
++    await seed(r);
++    const ids = Array.from({ length: 44 }, (_, index) => work.deliver(digest(index)));
++    // The last four are not on the page yet (they are what page r3 turns into in C3).
++    work.records = Array.from({ length: 10 }, (_, index) => ids.slice(index * 4, index * 4 + 4));
++    expect(await invoke(r, ["work", "busy"])).toEqual(idsOf(0, 13));
++    for (let index = 0; index < 9; index += 1) busy.deliver(digest(100 + index));
++    return { r, work, busy, ids };
++  }
++
++  describe("C2: the write after a short page that ended before the done message", () => {
++    it("is for the next page: page_token r3 and page_done the last message finished there (the done message is skipped, not read again)", async () => {
++      const { r } = await carried();
++
++      // busy takes 10 runs; work lists in full, re-lists 3 records (all finished with, done not among them), moves
++      // to page r3 (listed in full, skips the done message m0-0013, 27 after it), re-lists 1 record, fetches the
++      // first message after the done one, and has no run left for the next.
++      const second = await invoke(r, ["busy", "work"]);
++
++      expect(second).toEqual(["m0-0014"]);
++      expect(await cursorOf(r, "work")).toMatchObject({ history_id: "1000", page_token: "r3", page_done: "m0-0014", catch_up: 1 });
++    });
++
++    it("when nothing at all is fetched after the short page, the write keeps the carried id: page_token r1 (the page after the one record re-listed), page_done m0-0013", async () => {
++      const { r, busy } = await carried();
++      // busy now spends 12 runs (1 list + 11 fetches): work has 2 runs left after its first list, so it can re-list
++      // 1 record (token r1 comes next), which ends before the done message. Then there is no run to read from r1.
++      for (let index = 0; index < 2; index += 1) busy.deliver(digest(200 + index));
++
++      const second = await invoke(r, ["busy", "work"]);
++
++      expect(second).toEqual([]);
++      expect(await cursorOf(r, "work")).toMatchObject({ history_id: "1000", page_token: "r1", page_done: "m0-0013" });
++    });
++  });
++
++  describe("C3: a carried done message that is not on the next page", () => {
++    it("the next page is read whole and the cursor still advances", async () => {
++      const { r, work, ids } = await carried();
++      // Page r3 turns into four other messages (m0-0041 to m0-0044) after the first listing: the done message m0-0013
++      // and m0-0014 to m0-0016 are no longer on it.
++      afterNextWorkList(r, () => {
++        work.records = [...work.records.slice(0, 3), ids.slice(40, 44), ...work.records.slice(4)];
++      });
++
++      const second = await invoke(r, ["busy", "work"]);
++
++      // The carried id is not on page r3, so page r3 is read from its start.
++      expect(second).toEqual(["m0-0041"]);
++      expect(await cursorOf(r, "work")).toMatchObject({ history_id: "1000", page_token: "r3", page_done: "m0-0041" });
++
++      const all = [...idsOf(0, 13), ...second];
++      for (let invocation = 0; invocation < 8 && (await cursorOf(r, "work"))!.history_id !== "1044"; invocation += 1) {
++        all.push(...(await invoke(r)));
++      }
++
++      expect(await cursorOf(r, "work")).toMatchObject({ history_id: "1044", page_token: null, page_done: null });
++      expect(all.filter((id, index) => all.indexOf(id) !== index)).toEqual([]);
++      const expected = [...ids.slice(0, 13), ...ids.slice(40, 44), ...ids.slice(16, 40)].sort();
++      expect([...all].sort()).toEqual(expected);
++    });
++  });
++});
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 19:12:15 -0300
+Subject: [PATCH 6/6] fix(email-watch): skip a re-listed page only when it is a
+ prefix before the done id (#194)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/watcher.ts | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
+
+diff --git a/src/server/email-watch/watcher.ts b/src/server/email-watch/watcher.ts
+index d2607c5c..7cc92d67 100644
+--- a/src/server/email-watch/watcher.ts
++++ b/src/server/email-watch/watcher.ts
+@@ -364,7 +364,8 @@ export class EmailWatcher {
+     // A page that was paused part-way resumes after the message the cursor says it finished with. That position is
+     // decided from this full listing; a shorter re-listing below only reads a prefix of the same page.
+     const pending = counts.pending;
+-    const full = afterDone(list.output.history, pending);
++    const fullHistory = list.output.history;
++    const full = afterDone(fullHistory, pending);
+     if (pending !== null && !full.found) counts.pending = null;
+     let messages = await this.unseen(name, full.messages);
+     let pastShortPage = false;
+@@ -379,7 +380,9 @@ export class EmailWatcher {
+       }
+       const short = afterDone(list.output.history, full.found ? pending : null);
+       // The done message is beyond the short page: all of it is finished with. Move on and keep looking for it.
+-      pastShortPage = full.found && !short.found;
++      pastShortPage = full.found && !short.found && endsBeforeDone(list.output, fullHistory, pending);
++      // Otherwise the page changed under the re-listing: it is read whole (afterDone gave all of it) and the done
++      // message is no longer looked for.
+       messages = pastShortPage ? [] : await this.unseen(name, short.messages);
+     }
+     // The done message is passed (or was never on this page): nothing is left to look for.
+@@ -824,6 +827,19 @@ async function loadCursors(database: D1DatabaseBinding): Promise<Map<string, Cur
+   );
+ }
+ 
++/**
++ * Whether a re-listed (shorter) page is a prefix of the full listing that ends before doneId, with more pages after
++ * it. Raw ids are compared (label changes ignored), so a message that gained SPAM or TRASH between the two list
++ * calls does not break the test.
++ */
++function endsBeforeDone(shortOutput: Record<string, unknown>, fullHistory: unknown, doneId: string | null): boolean {
++  if (doneId === null || !readString(shortOutput.nextPageToken)) return false;
++  const fullIds = addedMessages(fullHistory, true).map((message) => message.id);
++  const shortIds = addedMessages(shortOutput.history, true).map((message) => message.id);
++  const doneAt = fullIds.indexOf(doneId);
++  return doneAt >= shortIds.length && shortIds.every((id, index) => id === fullIds[index]);
++}
++
+ /**
+  * The messages on a history page after doneId (the page's messages, all of them when doneId is null or not on the
+  * page), and whether doneId was on the page. History is append-only, so a prefix is the same at any page size.
+@@ -835,7 +851,7 @@ function afterDone(history: unknown, doneId: string | null): { messages: History
+ }
+ 
+ /** Messages added to the inbox on a history page, once each, without drafts, sent mail, spam or trash. */
+-function addedMessages(history: unknown): HistoryMessage[] {
++function addedMessages(history: unknown, keepSkippedLabels = false): HistoryMessage[] {
+   const seen = new Set<string>();
+   const messages: HistoryMessage[] = [];
+   for (const record of Array.isArray(history) ? history : []) {
+@@ -848,7 +864,7 @@ function addedMessages(history: unknown): HistoryMessage[] {
+       const labelIds = Array.isArray(message?.labelIds)
+         ? message.labelIds.filter((l): l is string => typeof l === "string")
+         : [];
+-      if (labelIds.some((label) => SKIPPED_LABELS.has(label))) continue;
++      if (!keepSkippedLabels && labelIds.some((label) => SKIPPED_LABELS.has(label))) continue;
+       messages.push({ id, labelIds });
+     }
+   }
+-- 
+2.34.1
+
