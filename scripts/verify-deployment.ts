@@ -332,11 +332,13 @@ async function checkGuardrail(
           ? `workspace:${row.profile.workspaceId}`
           : row.profile?.accountId && `account:${row.profile.accountId}`;
       const count = (id: string | undefined) => mine.filter((row) => id && identityOf(row) === id).length;
-      const repeated = mine.filter((row) => count(identityOf(row)) > 1).map((row) => row.connectionName);
+      const repeatedRows = mine.filter((row) => count(identityOf(row)) > 1);
+      const repeated = repeatedRows.map((row) => row.connectionName);
+      const sameWhat = repeatedRows.every((row) => identityOf(row)?.startsWith("workspace:")) ? "workspace" : "account";
       check(
         `each ${service} connection is a different ${service === "notion" ? "workspace" : "account"}`,
         repeated.length === 0,
-        repeated.length === 0 ? `${mine.length} connection(s)` : `same account under [${repeated.join(", ")}]`,
+        repeated.length === 0 ? `${mine.length} connection(s)` : `same ${sameWhat} under [${repeated.join(", ")}]`,
       );
     }
 

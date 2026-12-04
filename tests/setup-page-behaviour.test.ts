@@ -408,7 +408,7 @@ describe("describeConnected (S7, S8)", () => {
       const connections = [wconn("work", "user-1", "ws-A"), wconn("home", "user-2", "ws-A")];
       expect(describeConnected({ service: "notion", nickname: "home", connections })).toEqual({
         kind: "warn",
-        text: "home reaches the same Notion workspace as work, so it adds nothing. Undo removes home; Keep leaves both.",
+        text: "home reaches the same Notion workspace as work. If each sign-in shared different pages, that's fine: press Keep. If not, Undo removes home.",
         undo: { revoke: false },
       });
     });

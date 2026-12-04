@@ -386,12 +386,15 @@ export function describeConnected({ service, nickname, connections, existedBefor
       service === "notion" &&
       Boolean(found?.profile?.workspaceId) &&
       Boolean(accountsOf(connections, service).find((c) => c.connectionName === duplicateOf)?.profile?.workspaceId);
-    const text =
-      bothHaveWorkspace
-        ? `${nickname} reaches the same Notion workspace as ${duplicateOf}, so it adds nothing. Undo removes ${nickname}; Keep leaves both.`
-        : service === "notion"
-        ? `${nickname} signed in as the same Notion user as ${duplicateOf}. If you meant to connect a different workspace, that's fine: press Keep. If not, Undo removes ${nickname}.`
-        : `${nickname} is the same ${name} account as ${duplicateOf}${label}. Undo removes ${nickname} so you can connect a different account.`;
+    // Two sign-ins to one Notion workspace can share different pages, so a workspace repeat may still be wanted.
+    let text;
+    if (bothHaveWorkspace) {
+      text = `${nickname} reaches the same Notion workspace as ${duplicateOf}. If each sign-in shared different pages, that's fine: press Keep. If not, Undo removes ${nickname}.`;
+    } else if (service === "notion") {
+      text = `${nickname} signed in as the same Notion user as ${duplicateOf}. If you meant to connect a different workspace, that's fine: press Keep. If not, Undo removes ${nickname}.`;
+    } else {
+      text = `${nickname} is the same ${name} account as ${duplicateOf}${label}. Undo removes ${nickname} so you can connect a different account.`;
+    }
     return { kind: "warn", text, undo: { revoke: false } };
   }
   if (lookalike) {
