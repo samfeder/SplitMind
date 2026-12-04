@@ -167,14 +167,14 @@ describe("poll controller (S1, S2)", () => {
       expect(a.fetchConnections).toHaveBeenCalledTimes(1);
       a.popup.closed = true;
       await tick();
-      // exactly one more check on the tick that noticed the closed tab
-      expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+      // the tick that noticed the closed tab fetches, then re-fetches once (R2)
+      expect(a.fetchConnections).toHaveBeenCalledTimes(3);
       expect(a.onStatus).toHaveBeenCalledTimes(1);
       expect(a.onStatus).toHaveBeenCalledWith(CLOSED_MESSAGE, "error");
       expect(a.onFound).not.toHaveBeenCalled();
       expect(vi.getTimerCount()).toBe(0);
       await tick(TICK * 5);
-      expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+      expect(a.fetchConnections).toHaveBeenCalledTimes(3);
       expect(a.onStatus).toHaveBeenCalledTimes(1);
     });
 
@@ -198,7 +198,7 @@ describe("poll controller (S1, S2)", () => {
       a.popup.closed = true;
       poller.start(a.poll);
       await tick();
-      expect(a.fetchConnections).toHaveBeenCalledTimes(1);
+      expect(a.fetchConnections).toHaveBeenCalledTimes(2);
       expect(a.onStatus).toHaveBeenCalledWith(CLOSED_MESSAGE, "error");
     });
 

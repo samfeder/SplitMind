@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
+import { dirtyTreeMessage, staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
 // Runs the real scripts/deploy.ts in a throwaway checkout. Cloudflare is replaced by a stand-in `wrangler` that
@@ -1315,13 +1315,17 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       expect(readAccount().calls[0]).toBe("whoami");
     });
 
-    it("a folder that is not a git repo is treated as dirty: refused, and the account is never touched", () => {
+    it("a folder that is not a git repo is treated as dirty: refused (R3 wording), and the account is never touched", () => {
       rmSync(join(checkout, ".git"), { recursive: true, force: true });
 
       const result = deployAsIs({});
 
       expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain(hint);
+      expect(result.stderr).toContain(
+        "deploy: not a git repository, or it has no commits yet; pass --allow-dirty to deploy anyway",
+      );
+      // Nothing to commit or stash in a folder that is not a repository.
+      expect(result.stderr).not.toContain("commit or stash");
       expect(readAccount().calls).toEqual([]);
     });
 
@@ -1462,6 +1466,27 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
 
         expect(result.stderr).not.toContain(hint);
         expect(readAccount().calls[0]).toBe("whoami");
+      });
+    });
+
+    describe("R3: dirtyTreeMessage", () => {
+      it("an unreadable repo (not a repository, or no commits yet) gets exactly the pass-the-flag hint", () => {
+        expect(dirtyTreeMessage({ kind: "unreadable" })).toBe(
+          "not a git repository, or it has no commits yet; pass --allow-dirty to deploy anyway",
+        );
+      });
+
+      it("an unreadable repo is not told to commit or stash", () => {
+        expect(dirtyTreeMessage({ kind: "unreadable" })).not.toMatch(/commit or stash/);
+      });
+
+      it("the dirty-paths message is unchanged", () => {
+        expect(dirtyTreeMessage({ kind: "readable", head: "abc", dirtyPaths: ["a.txt", "b/c.txt"] })).toBe(
+          "uncommitted changes in the SplitMind tree (a.txt, b/c.txt); commit or stash them, or pass --allow-dirty",
+        );
+        expect(
+          dirtyTreeMessage({ kind: "readable", head: "abc", dirtyPaths: ["1", "2", "3", "4", "5", "6", "7"] }),
+        ).toBe("uncommitted changes in the SplitMind tree (1, 2, 3, 4, 5 and 2 more); commit or stash them, or pass --allow-dirty");
       });
     });
 
