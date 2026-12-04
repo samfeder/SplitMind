@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSy
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { dirtyTreeMessage, staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
+import { dirtyTreeMessage, isInteractive, staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
 // Runs the real scripts/deploy.ts in a throwaway checkout. Cloudflare is replaced by a stand-in `wrangler` that
@@ -45,7 +45,15 @@ if (args[0] === "whoami") {
     JSON.stringify({ type: "deploy", targets: ["https://splitmind.fake-subdomain.workers.dev"], bundle_size: { raw_bytes: 2097152, gzip_bytes: 1048576 } }) + "\\n");
 } else if (key === "secret list --config") {
   console.log(JSON.stringify(state.secrets.map((name) => ({ name, type: "secret_text" }))));
+  // FAKE_BREAK_AFTER_SECRET_LIST=1 makes every later spawn of this stand-in fail with ENOENT (its interpreter is gone),
+  // as when wrangler cannot be started at all.
+  if (process.env.FAKE_BREAK_AFTER_SECRET_LIST === "1") fs.writeFileSync(process.argv[1], "#!/nonexistent/interpreter\\n");
 } else if (args[0] === "secret" && args[1] === "put") {
+  // What each put saw in its environment: WRANGLER_LOG_SANITIZE decides whether real wrangler logs the request body.
+  (state.putEnv = state.putEnv || []).push({
+    call: args.join(" "),
+    sanitize: process.env.WRANGLER_LOG_SANITIZE === undefined ? null : process.env.WRANGLER_LOG_SANITIZE,
+  });
   // FAKE_FAIL_SECRET_PUT=<name> makes the put for that secret fail (the call is still recorded).
   if (process.env.FAKE_FAIL_SECRET_PUT === args[2]) {
     save();
@@ -57,6 +65,13 @@ if (args[0] === "whoami") {
   if (value === "") {
     save();
     console.error("fake wrangler: secret put " + args[2] + " got no value on stdin");
+    process.exit(1);
+  }
+  // FAKE_ECHO_STDIN_ON_PUT=1 plays a wrangler that logs the request body to stderr and then fails.
+  if (process.env.FAKE_ECHO_STDIN_ON_PUT === "1") {
+    (state.echoed = state.echoed || []).push(value);
+    save();
+    console.error("fake wrangler debug log: request body " + value);
     process.exit(1);
   }
   state.secrets.push(args[2]);
@@ -88,6 +103,10 @@ interface FakeAccount {
   secretValues: Record<string, string>;
   deployedOrigins: string[];
   probes?: string[];
+  // One entry per `secret put`: the call and the WRANGLER_LOG_SANITIZE it ran with (null when unset).
+  putEnv?: { call: string; sanitize: string | null }[];
+  // The stdin of each put that FAKE_ECHO_STDIN_ON_PUT made fail.
+  echoed?: string[];
 }
 
 let dir: string;
@@ -152,7 +171,14 @@ function readAccount(): FakeAccount {
 
 function runDeploy(env: NodeJS.ProcessEnv, args: string[]) {
   // Secrets in the outer environment (e.g. a cloud session set up to deploy) must not leak into these runs.
-  const { SPLITMIND_ADMIN_TOKEN: _admin, SPLITMIND_ENCRYPTION_KEY: _key, ...outer } = process.env;
+  // Likewise the interactive seam (#64) and the log-sanitize flag: an outer value must not decide what these runs see.
+  const {
+    SPLITMIND_ADMIN_TOKEN: _admin,
+    SPLITMIND_ENCRYPTION_KEY: _key,
+    SPLITMIND_TEST_INTERACTIVE: _interactive,
+    WRANGLER_LOG_SANITIZE: _sanitize,
+    ...outer
+  } = process.env;
   return spawnSync(process.execPath, [join(checkout, "scripts/deploy.ts"), ...args], {
     cwd: checkout,
     encoding: "utf8",
@@ -1974,5 +2000,147 @@ describe("deploy generates its own secrets (#64)", { timeout: 30_000 }, () => {
     expect(output).not.toContain("Admin token (shown once");
     expect(output).not.toContain("generated and stored");
     expect(output).not.toMatch(/[A-Za-z0-9+/]{43}=/);
+  });
+
+  // Delta 1 of spec #64. Pinned export: scripts/deploy.ts exports
+  //   isInteractive(env?: NodeJS.ProcessEnv, stdinIsTTY?: boolean, stdoutIsTTY?: boolean): boolean
+  // defaulting to process.env, process.stdin.isTTY and process.stdout.isTTY. Both streams must be terminals; the
+  // seam (SPLITMIND_TEST_INTERACTIVE === "1") counts only when env.SPLITMIND_WRANGLER is a non-empty string.
+  describe("isInteractive (delta 1)", () => {
+    const fake = { SPLITMIND_WRANGLER: "/tmp/fake-wrangler" };
+
+    it("is true only when stdin and stdout are both terminals", () => {
+      expect(isInteractive({}, true, true)).toBe(true);
+    });
+
+    it("is false when stdin is a terminal and stdout is piped or redirected (| tee log, > file)", () => {
+      expect(isInteractive({}, true, false)).toBe(false);
+      expect(isInteractive({}, true, undefined)).toBe(false);
+    });
+
+    it("is false when stdout is a terminal and stdin is not", () => {
+      expect(isInteractive({}, false, true)).toBe(false);
+      expect(isInteractive({}, undefined, true)).toBe(false);
+    });
+
+    it("is false when neither is a terminal", () => {
+      expect(isInteractive({}, false, false)).toBe(false);
+      expect(isInteractive({}, undefined, undefined)).toBe(false);
+    });
+
+    it("honours SPLITMIND_TEST_INTERACTIVE=1 when the fake wrangler is in use", () => {
+      expect(isInteractive({ ...fake, SPLITMIND_TEST_INTERACTIVE: "1" }, false, false)).toBe(true);
+    });
+
+    it("ignores SPLITMIND_TEST_INTERACTIVE=1 against real wrangler (SPLITMIND_WRANGLER unset or empty)", () => {
+      expect(isInteractive({ SPLITMIND_TEST_INTERACTIVE: "1" }, false, false)).toBe(false);
+      expect(isInteractive({ SPLITMIND_TEST_INTERACTIVE: "1", SPLITMIND_WRANGLER: "" }, false, false)).toBe(false);
+      expect(isInteractive({ SPLITMIND_TEST_INTERACTIVE: "1" }, true, false)).toBe(false);
+    });
+
+    it("still treats a real terminal as interactive when the seam is set without the fake", () => {
+      expect(isInteractive({ SPLITMIND_TEST_INTERACTIVE: "1" }, true, true)).toBe(true);
+    });
+
+    it("treats any seam value other than 1 as not interactive, even with the fake", () => {
+      for (const value of ["0", "", "true", "yes"]) {
+        expect(isInteractive({ ...fake, SPLITMIND_TEST_INTERACTIVE: value }, false, false), value).toBe(false);
+      }
+      expect(isInteractive(fake, false, false)).toBe(false);
+    });
+  });
+
+  describe("secret put hardening (delta 1)", () => {
+    const sanitizeOf = () => readAccount().putEnv ?? [];
+
+    it("runs every generated put with WRANGLER_LOG_SANITIZE=true", () => {
+      const result = run(INTERACTIVE);
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(sanitizeOf()).toEqual([
+        { call: `secret put ${KEY} --config wrangler.local.jsonc`, sanitize: "true" },
+        { call: `secret put ${ADMIN} --config wrangler.local.jsonc`, sanitize: "true" },
+      ]);
+    });
+
+    it("runs puts of values taken from the environment with WRANGLER_LOG_SANITIZE=true too", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(sanitizeOf()).toHaveLength(2);
+      expect(sanitizeOf().map((put) => put.sanitize)).toEqual(["true", "true"]);
+    });
+
+    it("overrides an outer WRANGLER_LOG_SANITIZE=false", () => {
+      const result = run({ ...INTERACTIVE, WRANGLER_LOG_SANITIZE: "false" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(sanitizeOf().map((put) => put.sanitize)).toEqual(["true", "true"]);
+    });
+
+    it("redacts a generated value that wrangler echoes to stderr when the put fails", () => {
+      const result = run({ ...INTERACTIVE, FAKE_ECHO_STDIN_ON_PUT: "1" });
+
+      expect(result.status).not.toBe(0);
+      const echoed = readAccount().echoed ?? [];
+      // The key put is first and fails, so only it was attempted; the echo carried a real generated value.
+      expect(echoed).toHaveLength(1);
+      expectRandom32(echoed[0]);
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(echoed[0]!.replace(/\n$/, ""));
+      expect(output).not.toContain(echoed[0]!.replace(/\n$/, "").slice(0, 20));
+      expect(result.stderr).toContain("[redacted]");
+      expect(result.stderr).toContain("fake wrangler debug log: request body");
+      expect(output).not.toContain("Admin token (shown once");
+    });
+
+    it("redacts the admin token when its put fails with wrangler echoing the body", () => {
+      seed({ [KEY]: existingKey });
+
+      const result = run({ ...INTERACTIVE, FAKE_ECHO_STDIN_ON_PUT: "1" });
+
+      expect(result.status).not.toBe(0);
+      const echoed = readAccount().echoed ?? [];
+      expect(echoed).toHaveLength(1);
+      expectRandom32(echoed[0]);
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(echoed[0]!.replace(/\n$/, ""));
+      expect(output).not.toMatch(/[A-Za-z0-9+/]{43}=/);
+      expect(result.stderr).toContain("[redacted]");
+    });
+
+    it("redacts an environment-sourced value that wrangler echoes when the put fails", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey, FAKE_ECHO_STDIN_ON_PUT: "1" });
+
+      expect(result.status).not.toBe(0);
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(adminToken);
+      expect(output).not.toContain(encryptionKey);
+      expect(result.stderr).toContain("[redacted]");
+    });
+
+    it("tells the person how to recover when the admin put fails: it may have landed, so rotate", () => {
+      const result = run({ ...INTERACTIVE, FAKE_FAIL_SECRET_PUT: ADMIN });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toMatch(/admin token was not set/i);
+      expect(result.stderr).toContain("If a re-run says the secrets are all set");
+      expect(result.stderr).toContain("the put may have landed anyway");
+      expect(result.stderr).toContain("rotate the admin token (docs/security.md#rotate-the-admin-token)");
+    });
+
+    it("keeps the could-not-start-wrangler hint when wrangler cannot be spawned during a generated put", () => {
+      const result = run({ ...INTERACTIVE, FAKE_BREAK_AFTER_SECRET_LIST: "1" });
+
+      expect(result.status).not.toBe(0);
+      // The put never ran: nothing was stored, so nothing can have been echoed or printed.
+      expect(puts()).toEqual([]);
+      expect(result.stderr).toContain("could not start wrangler");
+      expect(result.stderr).toContain("scripts/bootstrap.sh");
+      const output = result.stdout + result.stderr;
+      expect(output).not.toMatch(/[A-Za-z0-9+/]{43}=/);
+      expect(output).not.toContain("Admin token (shown once");
+      expect(output).not.toContain("generated and stored");
+    });
   });
 });
