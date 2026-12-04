@@ -216,7 +216,7 @@ Do this on a schedule, when a person who knew it leaves, or at once if you think
 ### Rotate the encryption key
 
 > This procedure has not been run end to end yet. Try it on a scratch deployment first. Tracking issue:
-> https://github.com/samfeder/SplitMind/issues/ROTATE
+> https://github.com/samfeder/SplitMind/issues/196
 
 **In-place rotation is not supported on Cloudflare.** Upstream's `runtime:data rotate-key` (with
 `OOMOL_CONNECT_NEW_ENCRYPTION_KEY`) re-encodes stored data, but covers only the Node server on SQLite or Postgres. See
