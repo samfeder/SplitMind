@@ -483,3 +483,46 @@ describe("cleanPastedSecret", () => {
     expect(cleanPastedSecret("abc+/=")).toBe("abc+/=");
   });
 });
+
+describe("an admin token that cannot be sent as a header (R6)", () => {
+  // A line break inside the token (a trailing one would be trimmed): fetch would throw with the whole header in its message.
+  const left = "L".repeat(24);
+  const right = "R".repeat(24);
+
+  function expectRefused(result: { status: number | null; stdout: string; stderr: string }): void {
+    expect(result.status).not.toBe(0);
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain(left);
+    expect(output).not.toContain(right);
+    expect(result.stderr).toMatch(/not usable/i);
+    expect(result.stderr).toContain("printable ASCII");
+    expect(result.stderr).toContain("control characters");
+    expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
+  }
+
+  it("refuses a token with an embedded newline before any request, without printing any of it", async () => {
+    const origin = await startWorker({ proxyOpen: false });
+
+    const result = await verify(origin, `${left}\n${right}`);
+
+    expectRefused(result);
+    expect(deletedTokens).toEqual([]);
+    expect(toolCalls).toEqual([]);
+  });
+
+  it("refuses an embedded carriage return, tab and space the same way", async () => {
+    const origin = await startWorker({ proxyOpen: false });
+    // (NUL cannot be put in an environment variable at all.)
+    for (const separator of ["\r", "\t", " "]) {
+      expectRefused(await verify(origin, `${left}${separator}${right}`));
+    }
+  });
+
+  it("still accepts an ordinary printable token (control)", async () => {
+    const origin = await startWorker({ proxyOpen: false });
+
+    const result = await verify(origin, ADMIN);
+
+    expect(result.status).toBe(0);
+  });
+});
