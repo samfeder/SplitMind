@@ -238,14 +238,16 @@ page loads both lists, so it shows no cards until they are clear.
 4. Clear every D1 table that holds old-key ciphertext, using your D1 database's name:
 
    ```bash
-   cd vendor/open-connector
-   for t in connections oauth_client_configs oauth_states connection_requests idempotency_records trigger_subscriptions; do
-     npx wrangler d1 execute <d1-database-name> --remote --config wrangler.local.jsonc --command "DELETE FROM $t"
-   done
+   (cd vendor/open-connector &&
+     for t in connections oauth_client_configs oauth_states connection_requests idempotency_records trigger_subscriptions; do
+       npx wrangler d1 execute <d1-database-name> --remote --config wrangler.local.jsonc --command "DELETE FROM $t"
+     done)
    ```
 
    This disconnects every account. `trigger_subscriptions` is included because its rows are encrypted too. Table names
-   come from the migrations under `vendor/open-connector/migrations`.
+   come from this repository's migrations under `vendor/open-connector/migrations` (SplitMind's patches add some). Two
+   upstream tables also hold ciphertext, `managed_project` and `marketplace_config`; SplitMind doesn't use them, so
+   they stay empty.
 5. Re-enter the OAuth client configs (the Gmail and Slack client secrets) **before** you reconnect anything.
 6. Open `<origin>/setup/` and reconnect each account.
 7. Redo what pointed at the old connections: runtime tokens limited by connection, and Claude grants limited to named
