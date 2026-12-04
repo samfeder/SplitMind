@@ -1,0 +1,968 @@
+SplitMind patch 0033 for OpenConnector v1.9.2. Apply after 0032.
+Upstream issue: not filed yet. Email watch subrequest budget, warn-once set, Node rule-list warning (#99, #165).
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Thu, 26 Nov 2026 09:40:10 -0300
+Subject: [PATCH 1/4] 0033 tests
+
+---
+ .../cloudflare-policy-list-warnings.test.ts   |  42 +++++
+ ...mcp-oauth-orphan-sweep-constructor.test.ts |  15 +-
+ src/server/email-watch/watcher.test.ts        | 151 ++++++++++++++++++
+ src/server/index-policy-list-warnings.test.ts | 111 +++++++++++++
+ 4 files changed, 318 insertions(+), 1 deletion(-)
+ create mode 100644 src/server/index-policy-list-warnings.test.ts
+
+diff --git a/src/server/cloudflare-policy-list-warnings.test.ts b/src/server/cloudflare-policy-list-warnings.test.ts
+index e0ba7082..122f3fdb 100644
+--- a/src/server/cloudflare-policy-list-warnings.test.ts
++++ b/src/server/cloudflare-policy-list-warnings.test.ts
+@@ -152,6 +152,48 @@ describe("env rule list warnings at startup (#162)", () => {
+     expect(mentioning(warn, first)).toHaveLength(2);
+   });
+ 
++  it("V2 (#165.2): two configs alternating in one isolate each warn exactly once", async () => {
++    const warn = spyOnConsole();
++    const a = `@AltA${counter + 1}`;
++    const b = `@AltB${counter + 1}`;
++    const site = await boot({ OOMOL_CONNECT_ALLOWED_ACTIONS: a });
++
++    for (const config of [a, b, a, b, a, b]) {
++      site.env.OOMOL_CONNECT_ALLOWED_ACTIONS = config;
++      expect((await site.request()).status).toBe(200);
++    }
++
++    expect(mentioning(warn, a)).toHaveLength(1);
++    expect(mentioning(warn, b)).toHaveLength(1);
++  });
++
++  it("V2 (#165.2): the remembered configs are bounded at 32, dropping the oldest", async () => {
++    const warn = spyOnConsole();
++    const tag = `Bound${counter + 1}x`;
++    const entry = (i: number) => `@${tag}${i}`;
++    // The logged message quotes the entry (entry "@x" matches nothing), which JSON.stringify escapes; the closing
++    // quote keeps entry 1 from matching entries 10 to 19.
++    const exact = (i: number) => `${entry(i)}\\"`;
++    const site = await boot({});
++    const visit = async (i: number) => {
++      site.env.OOMOL_CONNECT_ALLOWED_ACTIONS = entry(i);
++      expect((await site.request()).status).toBe(200);
++    };
++
++    for (let i = 1; i <= 33; i++) await visit(i);
++    for (let i = 1; i <= 33; i++) expect(mentioning(warn, `${exact(i)}`), `first visit of ${i}`).toHaveLength(1);
++
++    // The newest 32 are still remembered, so revisiting them is silent.
++    await visit(33);
++    await visit(2);
++    expect(mentioning(warn, `${exact(33)}`)).toHaveLength(1);
++    expect(mentioning(warn, `${exact(2)}`)).toHaveLength(1);
++
++    // Config 1 was the oldest when config 33 arrived, so it was forgotten and warns again.
++    await visit(1);
++    expect(mentioning(warn, `${exact(1)}`)).toHaveLength(2);
++  });
++
+   it("V1: the warning does not change behaviour: the app still starts and answers", async () => {
+     spyOnConsole();
+     const site = await boot({ OOMOL_CONNECT_ALLOWED_ACTIONS: `@Nope${counter + 1}` });
+diff --git a/src/server/cloudflare/mcp-oauth-orphan-sweep-constructor.test.ts b/src/server/cloudflare/mcp-oauth-orphan-sweep-constructor.test.ts
+index 8dbbdf1e..43aaa87a 100644
+--- a/src/server/cloudflare/mcp-oauth-orphan-sweep-constructor.test.ts
++++ b/src/server/cloudflare/mcp-oauth-orphan-sweep-constructor.test.ts
+@@ -3,7 +3,7 @@
+ // constructor throws; everything else is the real Worker over a real (sqlite-backed) D1 store.
+ import type { CloudflareEnv } from "./cloudflare-env.ts";
+ 
+-import { describe, expect, it, vi } from "vitest";
++import { afterEach, describe, expect, it, vi } from "vitest";
+ import worker from "../cloudflare.ts";
+ import { SqliteD1Database } from "../storage/d1/test-database.ts";
+ 
+@@ -27,6 +27,10 @@ const minute = 60_000;
+ const hour = 60 * minute;
+ 
+ describe("worker.scheduled when the orphan sweep cannot even be set up", () => {
++  afterEach(() => {
++    vi.restoreAllMocks();
++  });
++
+   it("S11 (#156): at UTC minute 17 with OAUTH_KV bound, the handler resolves instead of rejecting", async () => {
+     const kv = {
+       async put() {},
+@@ -49,6 +53,9 @@ describe("worker.scheduled when the orphan sweep cannot even be set up", () => {
+     if (scheduledTime > Date.now()) scheduledTime -= hour;
+     expect(new Date(scheduledTime).getUTCMinutes()).toBe(17);
+ 
++    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++    vi.spyOn(console, "info").mockImplementation(() => {});
++    vi.spyOn(console, "error").mockImplementation(() => {});
+     const pending: Promise<unknown>[] = [];
+     await worker.scheduled({ scheduledTime, cron: "* * * * *" }, env, {
+       waitUntil(promise) {
+@@ -59,5 +66,11 @@ describe("worker.scheduled when the orphan sweep cannot even be set up", () => {
+ 
+     expect(pending).toHaveLength(1);
+     await expect(Promise.all(pending)).resolves.toBeDefined();
++
++    // The failure is reported, as the skip event with reason "error" and the error's name, never its message.
++    const skipped = warn.mock.calls.filter((call) => call[0] === "mcp_oauth_orphan_sweep_skipped");
++    expect(skipped).toHaveLength(1);
++    expect(skipped[0]![1]).toEqual({ reason: "error", errorName: "Error" });
++    expect(JSON.stringify(warn.mock.calls)).not.toContain("constructor failed");
+   });
+ });
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index e2b8176c..e2db2106 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -689,6 +689,157 @@ describe("budget: at most 15 Gmail action runs per invocation", () => {
+   });
+ });
+ 
++// #99 (patch 0033): the budget counts external subrequests, not only Gmail runs. The Free plan allows 50; 10 stay
++// reserved for trigger maintenance, SaaS cleanup and the sweeps sharing the cron invocation, so the watch may charge 40.
++// A Gmail action run charges 2 (the DoH lookup plus the request), and each connection reserves 2 more before its first
++// run for a possible token refresh. MAX_ACTION_RUNS = 15 stays as a separate hard cap. The charge below is computed from
++// the runner calls the watcher made, a different way from the watcher's own counter.
++describe("budget: external subrequests, not only Gmail runs (#99)", () => {
++  const SUBREQUESTS = 40;
++  const MIN = 60_000;
++  type Call = { connectionName: string | undefined; actionId: string };
++
++  /** Units charged by a list of runner calls: 2 per run, plus 2 for every connection that made at least one run. */
++  const charged = (calls: readonly Call[]) => 2 * calls.length + 2 * new Set(calls.map((call) => call.connectionName)).size;
++
++  /** The units left for each connection at the moment its first run is made, in the order the connections were polled. */
++  function leftBeforeEachConnection(calls: readonly Call[]): { name: string; left: number }[] {
++    const seen = new Set<string | undefined>();
++    const result: { name: string; left: number }[] = [];
++    calls.forEach((call, index) => {
++      if (seen.has(call.connectionName)) return;
++      result.push({ name: String(call.connectionName), left: SUBREQUESTS - (2 * index + 2 * seen.size) });
++      seen.add(call.connectionName);
++    });
++    return result;
++  }
++
++  /** One invocation; returns the runner calls it made. */
++  async function invoke(r: Rig): Promise<Call[]> {
++    const before = r.runner.calls.length;
++    r.clock.now += MIN;
++    await r.run();
++    return r.runner.calls.slice(before);
++  }
++
++  /** n connections, each with a cursor at history 1000 and a distinct last_run_at, oldest first, so the order is n01..nNN. */
++  async function seededCursors(count: number): Promise<{ r: Rig; names: string[] }> {
++    const names = Array.from({ length: count }, (_, index) => `c${String(index + 1).padStart(2, "0")}`);
++    const r = rig(names);
++    for (const [index, name] of names.entries()) {
++      const at = iso(T0 - (count - index) * MIN);
++      await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++    }
++    return { r, names };
++  }
++
++  it("(a) one connection with plenty of mail makes at most 15 runs and charges at most 40 (runs x 2 + 2)", async () => {
++    const r = rig(["work"]);
++    await seed(r);
++    r.mailboxes.work!.maxPageSize = 8;
++    for (let n = 0; n < 60; n += 1) r.mailboxes.work!.deliver(failed(`Deployment failed for plenty-${n}`));
++
++    const calls = await invoke(r);
++    // The hard cap of 15 runs binds first: 15 x 2 + 2 = 32 is under 40.
++    expect(calls).toHaveLength(15);
++    expect(calls.length * 2 + 2).toBeLessThanOrEqual(SUBREQUESTS);
++    expect(charged(calls)).toBeLessThanOrEqual(SUBREQUESTS);
++    expect(await cursorOf(r)).toMatchObject({ history_id: "1000", catch_up: 1 });
++  });
++
++  it("(a) three connections with plenty of mail stop at the 15-run cap, which is the limit that runs out first (36 units)", async () => {
++    const r = rig(["acct-a", "acct-b", "acct-c"]);
++    await seed(r);
++    for (const mailbox of Object.values(r.mailboxes)) {
++      mailbox.maxPageSize = 5;
++      for (let n = 0; n < 30; n += 1) mailbox.deliver(failed(`Deployment failed for cap-${n}`));
++    }
++    const calls = await invoke(r);
++    expect(calls).toHaveLength(15);
++    expect(charged(calls)).toBeLessThanOrEqual(SUBREQUESTS);
++  });
++
++  it("(b) eight connections with a message each: at most 40 units charged, nobody polled with under 4 left, the unreached get catch_up = 1", async () => {
++    const names = Array.from({ length: 8 }, (_, index) => `acct-${index + 1}`);
++    const r = rig(names);
++    await seed(r);
++    for (const name of names) r.mailboxes[name]!.deliver(failed(`Deployment failed for ${name}`));
++
++    const calls = await invoke(r);
++
++    expect(charged(calls)).toBeLessThanOrEqual(SUBREQUESTS);
++    for (const { name, left } of leftBeforeEachConnection(calls)) {
++      expect(left, `${name} was polled with ${left} units left`).toBeGreaterThanOrEqual(4);
++    }
++    const reached = new Set(calls.map((call) => call.connectionName));
++    // Six connections cost 6 each (reserve 2, list 2, fetch 2) = 36, so at least those six are served.
++    expect(reached.size).toBeGreaterThanOrEqual(6);
++    expect(reached.size).toBeLessThan(8);
++    for (const name of names.slice(0, 6)) expect(reached.has(name), `${name} reached`).toBe(true);
++    for (const name of names) {
++      if (!reached.has(name)) expect((await cursorOf(r, name))!.catch_up, `${name} not reached`).toBe(1);
++    }
++    expect(await r.watcher.needsCatchUp()).toBe(true);
++    // The ones served in full are not flagged and have their item.
++    for (const name of names.slice(0, 6)) {
++      expect(await cursorOf(r, name), name).toMatchObject({ history_id: "1001", catch_up: 0 });
++      expect(await itemsOf(r, `connection_name = '${name}'`), name).toHaveLength(1);
++    }
++  });
++
++  it("(b) twelve idle connections: 4 units each (reserve 2 + one list run) reaches exactly ten, and the last two get catch_up = 1", async () => {
++    const { r, names } = await seededCursors(12);
++
++    const calls = await invoke(r);
++
++    expect(calls).toHaveLength(10);
++    expect(charged(calls)).toBe(SUBREQUESTS);
++    expect(leftBeforeEachConnection(calls).map((entry) => entry.left)).toEqual([40, 36, 32, 28, 24, 20, 16, 12, 8, 4]);
++    expect([...new Set(calls.map((call) => call.connectionName))]).toEqual(names.slice(0, 10));
++    for (const name of names.slice(0, 10)) expect((await cursorOf(r, name))!.catch_up, name).toBe(0);
++    for (const name of names.slice(10)) expect((await cursorOf(r, name))!.catch_up, name).toBe(1);
++    expect(await r.watcher.needsCatchUp()).toBe(true);
++  });
++
++  it("(b) first-run get_profile calls are Gmail runs too: ten connections with no cursor are started per invocation, not fifteen", async () => {
++    const names = Array.from({ length: 12 }, (_, index) => `new-${String(index + 1).padStart(2, "0")}`);
++    const r = rig(names);
++    const calls = await invoke(r);
++    expect(calls).toHaveLength(10);
++    expect(charged(calls)).toBeLessThanOrEqual(SUBREQUESTS);
++    const created = await selectAll<{ connection_name: string }>(r.db, "select connection_name from email_watch_cursors order by connection_name");
++    expect(created.map((row) => row.connection_name)).toEqual(names.slice(0, 10));
++  });
++
++  it("(b) the connections the budget did not reach are served first on the next invocation, and every item ends up stored once", async () => {
++    const names = Array.from({ length: 8 }, (_, index) => `acct-${index + 1}`);
++    const r = rig(names);
++    await seed(r);
++    for (const name of names) {
++      for (let n = 0; n < 3; n += 1) r.mailboxes[name]!.deliver(failed(`Deployment failed for ${name}-${n}`));
++    }
++
++    let invocations = 0;
++    do {
++      invocations += 1;
++      expect(invocations).toBeLessThanOrEqual(10);
++      const calls = await invoke(r);
++      expect(calls.length).toBeLessThanOrEqual(15);
++      expect(charged(calls)).toBeLessThanOrEqual(SUBREQUESTS);
++      for (const { name, left } of leftBeforeEachConnection(calls)) {
++        expect(left, `${name} polled with ${left} left in invocation ${invocations}`).toBeGreaterThanOrEqual(4);
++      }
++    } while (await r.watcher.needsCatchUp());
++
++    // One invocation cannot serve all eight (8 x (2 + 2 x 4) = 80 units), so the catch-up had to carry on.
++    expect(invocations).toBeGreaterThan(1);
++    const rows = await itemsOf(r);
++    expect(rows).toHaveLength(24);
++    expect(new Set(rows.map((row) => `${row.connection_name}:${row.gmail_message_id}`)).size).toBe(24);
++    for (const name of names) expect(await cursorOf(r, name), name).toMatchObject({ history_id: "1003", page_token: null, catch_up: 0 });
++  });
++});
++
+ describe("dedup", () => {
+   async function twoAccounts() {
+     const r = rig(["work", "ops"]);
+diff --git a/src/server/index-policy-list-warnings.test.ts b/src/server/index-policy-list-warnings.test.ts
+new file mode 100644
+index 00000000..a9d19fe4
+--- /dev/null
++++ b/src/server/index-policy-list-warnings.test.ts
+@@ -0,0 +1,111 @@
++// #165.1: on the Node server, env rule list entries that can never match are reported through console.warn, the same
++// channel as the OOMOL_CONNECT_READ_ONLY_CONNECTIONS warnings printed right next to them at startup, and with the
++// same message text the Worker prints (see cloudflare-policy-list-warnings.test.ts). index.ts starts the server when
++// it is imported, so each test imports it fresh with the listener and the proxy hook stood in for and a real
++// runtime over a temporary data directory.
++import { mkdtempSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++const loggerWarn = vi.fn();
++vi.mock("./logger.ts", () => {
++  const logger = { warn: loggerWarn, info: vi.fn(), error: vi.fn(), debug: vi.fn(), child: () => logger };
++  return { logger };
++});
++
++vi.mock("node:http", async (importActual) => ({
++  ...(await importActual<typeof import("node:http")>()),
++  setGlobalProxyFromEnv: () => {},
++}));
++
++vi.mock("@hono/node-server", () => ({
++  serve: () => ({ close: (done?: (error?: Error) => void) => done?.() }),
++}));
++
++const ENV_KEYS = [
++  "OOMOL_CONNECT_DATA_DIR",
++  "OOMOL_CONNECT_ALLOWED_ACTIONS",
++  "OOMOL_CONNECT_BLOCKED_ACTIONS",
++  "OOMOL_CONNECT_ALLOWED_TRIGGERS",
++  "OOMOL_CONNECT_READ_ONLY_CONNECTIONS",
++];
++const savedEnv = new Map<string, string | undefined>();
++let dataDir: string;
++let warn: ReturnType<typeof vi.spyOn>;
++const savedArgv = process.argv;
++
++beforeEach(() => {
++  for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
++  for (const key of ENV_KEYS) delete process.env[key];
++  dataDir = mkdtempSync(join(tmpdir(), "oc-index-warn-"));
++  process.env.OOMOL_CONNECT_DATA_DIR = dataDir;
++  process.argv = [process.argv[0]!, "index.ts"];
++  loggerWarn.mockClear();
++  warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++  vi.spyOn(console, "error").mockImplementation(() => {});
++  vi.resetModules();
++});
++
++afterEach(async () => {
++  // Let the server's shutdown chain close the runtime database it opened.
++  process.emit("SIGTERM");
++  await new Promise((resolve) => setTimeout(resolve, 50));
++  vi.restoreAllMocks();
++  process.argv = savedArgv;
++  for (const [key, value] of savedEnv) {
++    if (value === undefined) delete process.env[key];
++    else process.env[key] = value;
++  }
++  rmSync(dataDir, { recursive: true, force: true });
++});
++
++const consoleLines = () => warn.mock.calls.map((call) => call.map(String).join(" "));
++const loggerLines = () => loggerWarn.mock.calls.map((call) => call.map((part) => JSON.stringify(part)).join(" "));
++
++// Importing the server entry loads the whole server graph again for every test, which is slow on a cold cache.
++describe("Node server startup warnings for env rule lists (#165.1)", { timeout: 60_000 }, () => {
++  it("V1: a bad action-list entry is reported once through console.warn with the rule-list message text", async () => {
++    process.env.OOMOL_CONNECT_ALLOWED_ACTIONS = "@Reads165, gmail.*";
++    await import("./index.ts");
++
++    const hits = consoleLines().filter((line) => line.includes("@Reads165"));
++    expect(hits).toHaveLength(1);
++    expect(hits[0]).toContain("OOMOL_CONNECT rule list: ");
++    expect(hits[0]).toContain("matches nothing");
++  });
++
++  it("V1: the rule-list warning does not go through the pino logger", async () => {
++    process.env.OOMOL_CONNECT_ALLOWED_ACTIONS = "@Reads165b";
++    await import("./index.ts");
++
++    expect(loggerLines().filter((line) => line.includes("@Reads165b"))).toEqual([]);
++    expect(loggerLines().filter((line) => line.includes("OOMOL_CONNECT rule list"))).toEqual([]);
++  });
++
++  it("V1: it shares a channel with the read-only-connections warning printed next to it", async () => {
++    process.env.OOMOL_CONNECT_ALLOWED_ACTIONS = "@Reads165c";
++    process.env.OOMOL_CONNECT_READ_ONLY_CONNECTIONS = "Gmail165c:main";
++    await import("./index.ts");
++
++    const lines = consoleLines();
++    expect(lines.filter((line) => line.includes("Gmail165c"))).toHaveLength(1);
++    expect(lines.filter((line) => line.includes("@Reads165c"))).toHaveLength(1);
++  });
++
++  it("V1: a bad entry in the blocked and trigger lists is reported too", async () => {
++    process.env.OOMOL_CONNECT_BLOCKED_ACTIONS = "@read.*165d";
++    process.env.OOMOL_CONNECT_ALLOWED_TRIGGERS = "@read";
++    await import("./index.ts");
++    expect(consoleLines().filter((line) => line.includes("@read.*165d"))).toHaveLength(1);
++    expect(consoleLines().filter((line) => line.includes("applies to actions only"))).toHaveLength(1);
++  });
++
++  it("V1: logs nothing about rule lists when they are all valid", async () => {
++    process.env.OOMOL_CONNECT_ALLOWED_ACTIONS = "@read, gmail.valid165e";
++    process.env.OOMOL_CONNECT_BLOCKED_ACTIONS = "gmail.send_message";
++    await import("./index.ts");
++    expect(consoleLines().filter((line) => line.includes("rule list"))).toEqual([]);
++    expect(loggerLines().filter((line) => line.includes("rule list"))).toEqual([]);
++  });
++});
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Thu, 26 Nov 2026 09:50:37 -0300
+Subject: [PATCH 2/4] 0033: email watch subrequest budget, warn-once set, Node
+ rule-list warning
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KnEZjFYCq8zqEw7dz6
+---
+ src/server/cloudflare.ts               | 10 ++-
+ src/server/email-watch/watcher.test.ts | 36 +++++------
+ src/server/email-watch/watcher.ts      | 84 +++++++++++++++++++++-----
+ src/server/index.ts                    |  2 +-
+ 4 files changed, 96 insertions(+), 36 deletions(-)
+
+diff --git a/src/server/cloudflare.ts b/src/server/cloudflare.ts
+index a283d48b..9d5508a7 100644
+--- a/src/server/cloudflare.ts
++++ b/src/server/cloudflare.ts
+@@ -249,7 +249,8 @@ async function createRuntimeDatabase(env: CloudflareEnv): Promise<D1RuntimeDatab
+ }
+ 
+ // Raw env rule lists already warned about, so each bad entry is logged once per isolate per config.
+-let policyWarnedFor: string | undefined;
++const MAX_WARNED_CONFIGS = 32;
++const policyWarnedFor = new Set<string>();
+ 
+ function createActionPolicy(env: CloudflareEnv): ActionPolicyService {
+   const config = {
+@@ -261,8 +262,11 @@ function createActionPolicy(env: CloudflareEnv): ActionPolicyService {
+     blockedTriggers: parseActionPolicyList(env.OOMOL_CONNECT_BLOCKED_TRIGGERS),
+   };
+   const rawKey = JSON.stringify(config);
+-  if (policyWarnedFor !== rawKey) {
+-    policyWarnedFor = rawKey;
++  if (!policyWarnedFor.has(rawKey)) {
++    policyWarnedFor.add(rawKey);
++    // Insertion-ordered: when full, drop the oldest key.
++    if (policyWarnedFor.size > MAX_WARNED_CONFIGS)
++      policyWarnedFor.delete(policyWarnedFor.values().next().value as string);
+     for (const warning of policyListWarnings(config)) console.warn(`OOMOL_CONNECT rule list: ${warning}`);
+   }
+   return new ActionPolicyService(config);
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index e2db2106..25885959 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -679,12 +679,14 @@ describe("budget: at most 15 Gmail action runs per invocation", () => {
+     const r = rig(names);
+     const created = () =>
+       selectAll<{ connection_name: string }>(r.db, "select connection_name from email_watch_cursors where connection_name like 'acct-%'");
+-    // Off-by-one guard: exactly 15 get_profile runs, not 14 and not 16.
+-    expect(await r.runCounting()).toBe(15);
+-    expect(await created()).toHaveLength(15);
+-    expect(await r.runCounting()).toBe(15);
++    // Off-by-one guard: exactly 10 get_profile runs (reserve 2 + run 2 each under 40), not 9 and not 11.
++    expect(await r.runCounting()).toBe(10);
++    expect(await created()).toHaveLength(10);
++    expect(await r.runCounting()).toBe(10);
++    expect(await created()).toHaveLength(20);
++    expect(await r.runCounting()).toBe(10);
+     expect(await created()).toHaveLength(30);
+-    expect(await r.runCounting()).toBeLessThanOrEqual(15);
++    expect(await r.runCounting()).toBeLessThanOrEqual(10);
+     expect((await created()).map((row) => row.connection_name).sort()).toEqual([...names].sort());
+   });
+ });
+@@ -2530,12 +2532,12 @@ describe("failing connections (patch 0015, #96)", () => {
+       return r;
+     }
+ 
+-    it("the connection after the 15th is flagged and the rest are not", async () => {
++    it("the connection after the 10th is flagged and the rest are not", async () => {
+       const r = await sixteen();
+       await runAt(r, T0 + 5 * MIN);
+-      expect(r.runner.calls).toHaveLength(15);
+-      expect((await cursorOf(r, "n16"))!.catch_up).toBe(1);
+-      for (const name of names.slice(0, 15)) expect((await cursorOf(r, name))!.catch_up, name).toBe(0);
++      expect(r.runner.calls).toHaveLength(10);
++      expect((await cursorOf(r, "n11"))!.catch_up).toBe(1);
++      for (const name of names.slice(0, 10)) expect((await cursorOf(r, name))!.catch_up, name).toBe(0);
+       expect(await r.watcher.needsCatchUp()).toBe(true);
+     });
+ 
+@@ -2550,12 +2552,12 @@ describe("failing connections (patch 0015, #96)", () => {
+ 
+     it("an expired history that needs a profile call the budget cannot pay for keeps catch_up = 1 (budget, not failure)", async () => {
+       const r = await sixteen();
+-      // n15 is polled with the 15th and last run, its history is gone, and the profile call that follows has no budget.
+-      r.mailboxes.n15!.deliver(failed("Deployment failed before the gap"));
+-      r.mailboxes.n15!.expireHistory();
++      // n10 is polled with the 10th and last run, its history is gone, and the profile call that follows has no budget.
++      r.mailboxes.n10!.deliver(failed("Deployment failed before the gap"));
++      r.mailboxes.n10!.expireHistory();
+       await runAt(r, T0 + 5 * MIN);
+-      expect(r.runner.calls).toHaveLength(15);
+-      expect(await cursorOf(r, "n15")).toMatchObject({ history_id: "1000", catch_up: 1 });
++      expect(r.runner.calls).toHaveLength(10);
++      expect(await cursorOf(r, "n10")).toMatchObject({ history_id: "1000", catch_up: 1 });
+       expect((await itemsOf(r)).filter((row) => row.rule_id === "watch-gap")).toEqual([]);
+     });
+   });
+@@ -3102,14 +3104,14 @@ describe("a name that never started gets a stub cursor (patch 0016, #125 decisio
+       expect(broken.runner.calls).toEqual([]);
+     });
+ 
+-    it("a budget-starved first attempt creates no stub: with 16 failing names the 16th is not tried and has no row", async () => {
++    it("a budget-starved first attempt creates no stub: with 16 failing names the 11th is not tried and has no row", async () => {
+       const names = Array.from({ length: 16 }, (_, index) => `n${String(index + 1).padStart(2, "0")}`);
+       const r = rig(names);
+       for (const name of names) r.mailboxes[name]!.failWith("profile", 500);
+       await runAt(r, FIRST);
+-      expect(r.runner.calls).toHaveLength(15);
++      expect(r.runner.calls).toHaveLength(10);
+       const rows = await selectAll<{ connection_name: string; history_id: string }>(r.db, "select connection_name, history_id from email_watch_cursors order by connection_name");
+-      expect(rows.map((row) => row.connection_name)).toEqual(names.slice(0, 15));
++      expect(rows.map((row) => row.connection_name)).toEqual(names.slice(0, 10));
+       expect(rows.every((row) => row.history_id === "")).toBe(true);
+     });
+ 
+diff --git a/src/server/email-watch/watcher.ts b/src/server/email-watch/watcher.ts
+index f436524a..ffde3640 100644
+--- a/src/server/email-watch/watcher.ts
++++ b/src/server/email-watch/watcher.ts
+@@ -1,16 +1,22 @@
+ import type { ActionPolicySnapshot } from "../../core/action-policy.ts";
+ import type { RuntimeLogger } from "../../core/types.ts";
+ import type { D1DatabaseBinding } from "../cloudflare/cloudflare-bindings.ts";
+-import type { MailHeader } from "./rules.ts";
+ import type { WatchActionRunner, WatchGmailClient } from "./gmail-access.ts";
++import type { MailHeader } from "./rules.ts";
+ 
+ import { createWatchGmailClient, WATCH_ACTION_IDS } from "./gmail-access.ts";
+ import { classifyMessage } from "./rules.ts";
+ 
+ /**
+- * Gmail action runs per invocation. The Free plan allows 50 subrequests; each Gmail run costs two (the guarded
+- * fetch's uncached DNS lookup, then the request) and a token refresh costs more, so 15 stays under the cap.
++ * Subrequests one invocation may spend. The Free plan allows 50; 10 stay free for trigger maintenance, SaaS cleanup
++ * and the sweeps that share the cron invocation.
+  */
++const SUBREQUEST_BUDGET = 40;
++/** A Gmail action run costs two subrequests: the guarded fetch's uncached DNS lookup, then the request. */
++const RUN_COST = 2;
++/** Reserved before a connection's first Gmail run in an invocation, for a possible token refresh. */
++const REFRESH_RESERVE = 2;
++/** Hard cap on Gmail runs per invocation, separate from the subrequest budget: whichever runs out first stops the run. */
+ const MAX_ACTION_RUNS = 15;
+ const MAX_PAGE_SIZE = 20;
+ const DAY_MS = 86_400_000;
+@@ -84,9 +90,26 @@ type PollStep =
+   | { state: "abort"; code: string };
+ 
+ interface Budget {
++  /** Subrequests still unspent. */
++  units: number;
++  /** Gmail runs still allowed under MAX_ACTION_RUNS. */
++  runs: number;
++  /** The most Gmail runs the budget can still pay for. */
+   remaining: number;
+ }
+ 
++function newBudget(): Budget {
++  return budgetOf(SUBREQUEST_BUDGET, MAX_ACTION_RUNS);
++}
++
++function budgetOf(units: number, runs: number): Budget {
++  return { units, runs, remaining: Math.max(0, Math.min(runs, Math.floor(units / RUN_COST))) };
++}
++
++function spend(budget: Budget, units: number, runs: number): void {
++  Object.assign(budget, budgetOf(budget.units - units, budget.runs - runs));
++}
++
+ interface PageCounts {
+   fetched: number;
+   stored: number;
+@@ -120,17 +143,19 @@ export class EmailWatcher {
+     this.now = options.now ?? Date.now;
+   }
+ 
+-  /** One invocation: up to 15 Gmail action runs, oldest last run first. */
++  /** One invocation: up to 15 Gmail action runs within 40 subrequests, oldest last run first. */
+   async run(): Promise<void> {
+     const cursors = await loadCursors(this.database);
+-    const budget: Budget = { remaining: MAX_ACTION_RUNS };
++    const budget = newBudget();
+     const waiting: string[] = [];
+ 
+     for (const name of this.orderConnections(cursors)) {
+-      if (budget.remaining <= 0) {
++      // A connection needs its refresh reserve plus one run.
++      if (budget.units < REFRESH_RESERVE + RUN_COST || budget.runs <= 0) {
+         if (cursors.has(name)) waiting.push(name);
+         continue;
+       }
++      spend(budget, REFRESH_RESERVE, 0);
+       try {
+         await this.pollConnection(name, cursors.get(name), budget);
+       } catch (error) {
+@@ -173,7 +198,10 @@ export class EmailWatcher {
+     }
+     await this.settle(name, cursor, step, budget);
+     if (counts.fetched > 0) {
+-      this.logger.info({ connectionName: name, ...counts, unmatched: counts.fetched - counts.stored - counts.merged }, "email watch checked a connection");
++      this.logger.info(
++        { connectionName: name, ...counts, unmatched: counts.fetched - counts.stored - counts.merged },
++        "email watch checked a connection",
++      );
+     }
+   }
+ 
+@@ -223,7 +251,10 @@ export class EmailWatcher {
+       // Nothing changed: another invocation already purged and restarted this name. Leave it to that one.
+       const dropped = results.reduce((sum, result) => sum + (result.meta?.changes ?? 0), 0);
+       if (dropped === 0) return { kind: "stop" };
+-      this.logger.warn({ connectionName: name }, "email watch dropped what it had stored for a name that points elsewhere now");
++      this.logger.warn(
++        { connectionName: name },
++        "email watch dropped what it had stored for a name that points elsewhere now",
++      );
+     }
+     if (current === undefined) {
+       if (!cursor) this.logSkip(name, "connection_not_found");
+@@ -411,7 +442,7 @@ export class EmailWatcher {
+ 
+   private async callGmail(budget: Budget, name: string, actionId: string, input: unknown): Promise<GmailReply> {
+     if (budget.remaining <= 0) return { kind: "no_budget" };
+-    budget.remaining -= 1;
++    spend(budget, RUN_COST, 1);
+     let run;
+     try {
+       run = await this.gmail.call(name, actionId, input);
+@@ -434,7 +465,10 @@ export class EmailWatcher {
+   }
+ 
+   /** Classify a fetched message and keep it if a rule matches. Everything else about the message is dropped here. */
+-  private async keepIfNeedsAction(name: string, output: Record<string, unknown>): Promise<"stored" | "merged" | "none"> {
++  private async keepIfNeedsAction(
++    name: string,
++    output: Record<string, unknown>,
++  ): Promise<"stored" | "merged" | "none"> {
+     const headers = readHeaders(output);
+     const match = headers && classifyMessage(headers);
+     const messageId = readString(output.messageId);
+@@ -493,7 +527,11 @@ export class EmailWatcher {
+   }
+ 
+   private insertGapItem(name: string, lastCheckedAt: string): Promise<void> {
+-    return this.insertPendingGap(name, "watch-gap", `Mail between ${formatMinute(lastCheckedAt)} and now was not checked`);
++    return this.insertPendingGap(
++      name,
++      "watch-gap",
++      `Mail between ${formatMinute(lastCheckedAt)} and now was not checked`,
++    );
+   }
+ 
+   /** A pending watch_gap item with no message behind it (no sender, no text but a fixed sentence and a time). */
+@@ -538,7 +576,16 @@ export class EmailWatcher {
+            last_success_at = ?, failing_notice_at = null
+          where connection_name = ? and history_id = ? and page_token is ?`,
+       )
+-      .bind(next.historyId, next.pageToken, this.nowIso(), next.catchUp ? 1 : 0, this.nowIso(), old.connectionName, old.historyId, old.pageToken)
++      .bind(
++        next.historyId,
++        next.pageToken,
++        this.nowIso(),
++        next.catchUp ? 1 : 0,
++        this.nowIso(),
++        old.connectionName,
++        old.historyId,
++        old.pageToken,
++      )
+       .run();
+     return (result.meta.changes ?? 0) > 0;
+   }
+@@ -650,13 +697,18 @@ async function purgeUnwatched(
+     await database.prepare(`delete from ${table}`).run();
+     return;
+   }
+-  const { results } = await database.prepare(`select distinct connection_name from ${table}`).all<{ connection_name: string }>();
++  const { results } = await database
++    .prepare(`select distinct connection_name from ${table}`)
++    .all<{ connection_name: string }>();
+   const keep = new Set(watched);
+   const unwatched = results.map((row) => row.connection_name).filter((name) => !keep.has(name));
+   for (let start = 0; start < unwatched.length; start += PURGE_CHUNK_SIZE) {
+     const chunk = unwatched.slice(start, start + PURGE_CHUNK_SIZE);
+     const marks = chunk.map(() => "?").join(", ");
+-    await database.prepare(`delete from ${table} where connection_name in (${marks})`).bind(...chunk).run();
++    await database
++      .prepare(`delete from ${table} where connection_name in (${marks})`)
++      .bind(...chunk)
++      .run();
+   }
+ }
+ 
+@@ -713,7 +765,9 @@ function addedMessages(history: unknown): HistoryMessage[] {
+       const id = readString(message?.id);
+       if (!id || seen.has(id)) continue;
+       seen.add(id);
+-      const labelIds = Array.isArray(message?.labelIds) ? message.labelIds.filter((l): l is string => typeof l === "string") : [];
++      const labelIds = Array.isArray(message?.labelIds)
++        ? message.labelIds.filter((l): l is string => typeof l === "string")
++        : [];
+       if (labelIds.some((label) => SKIPPED_LABELS.has(label))) continue;
+       messages.push({ id, labelIds });
+     }
+diff --git a/src/server/index.ts b/src/server/index.ts
+index 609d3f3f..9b54e31e 100644
+--- a/src/server/index.ts
++++ b/src/server/index.ts
+@@ -77,7 +77,7 @@ async function main(): Promise<void> {
+     allowedTriggers: parseActionPolicyList(process.env.OOMOL_CONNECT_ALLOWED_TRIGGERS),
+     blockedTriggers: parseActionPolicyList(process.env.OOMOL_CONNECT_BLOCKED_TRIGGERS),
+   };
+-  for (const warning of policyListWarnings(actionPolicy)) logger.warn(`OOMOL_CONNECT rule list: ${warning}`);
++  for (const warning of policyListWarnings(actionPolicy)) console.warn(`OOMOL_CONNECT rule list: ${warning}`);
+   const runtime = await createConnectorRuntime({
+     dataDir,
+     publicOrigin,
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Thu, 3 Dec 2026 23:06:42 -0300
+Subject: [PATCH 3/4] 0033 follow-up tests: reserve at first run, run cap,
+ n12-n16
+
+---
+ src/server/email-watch/watcher.test.ts | 132 ++++++++++++++++++++++++-
+ 1 file changed, 130 insertions(+), 2 deletions(-)
+
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index 25885959..6a0f5f3f 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -803,6 +803,129 @@ describe("budget: external subrequests, not only Gmail runs (#99)", () => {
+     expect(await r.watcher.needsCatchUp()).toBe(true);
+   });
+ 
++  // W1: the 2-unit token-refresh reserve is charged once per connection, immediately before that connection's first
++  // Gmail run. A connection that makes no Gmail run (it resolves to nothing, or resolving it fails) is charged nothing.
++  // Eligibility is unchanged: a connection is tried while at least 4 units are left (reserve 2 + one run 2).
++  describe("(W1) the refresh reserve is charged at the first Gmail run, not for a connection that makes none", () => {
++    const healthyNames = Array.from({ length: 11 }, (_, index) => `h${String(index + 1).padStart(2, "0")}`);
++
++    /** What stops the "gone" connection from making a Gmail run. */
++    type Cause = "no cursor, resolves to nothing" | "cursor, resolves to nothing (purged)" | "no cursor, resolving throws" | "cursor, resolving throws (abort)";
++    const causes: Cause[] = [
++      "no cursor, resolves to nothing",
++      "cursor, resolves to nothing (purged)",
++      "no cursor, resolving throws",
++      "cursor, resolving throws (abort)",
++    ];
++
++    /**
++     * The 11 healthy connections h01..h11, each with an idle cursor, oldest first, plus "gone", which makes no Gmail
++     * run. A connection with no cursor sorts before every other; one with a cursor sorts by last_run_at, so
++     * `after` (how many healthy ones come before it) places it. Pass withGone = false for the same rig without it.
++     */
++    async function rigWithGone(cause: Cause, after: number, withGone: boolean): Promise<Rig> {
++      const hasCursor = cause.startsWith("cursor");
++      const names = withGone ? ["gone", ...healthyNames] : [...healthyNames];
++      const r = rig(names);
++      for (const [index, name] of healthyNames.entries()) {
++        const at = iso(T0 - (100 - 2 * index) * MIN);
++        await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++      }
++      if (!withGone) return r;
++      if (cause.includes("resolves to nothing")) r.runner.resolved.gone = undefined;
++      else r.runner.resolved.gone = new Error("connection store unavailable");
++      if (hasCursor) {
++        const at = iso(T0 - (100 - 2 * after + 1) * MIN);
++        await insertCursor(r.db, { connection_name: "gone", history_id: "1000", last_run_at: at, last_success_at: at, connection_id: "a".repeat(64) });
++      }
++      return r;
++    }
++
++    const cases: [Cause, number][] = [
++      ["no cursor, resolves to nothing", 0],
++      ["no cursor, resolving throws", 0],
++      ["cursor, resolves to nothing (purged)", 0],
++      ["cursor, resolves to nothing (purged)", 9],
++      ["cursor, resolving throws (abort)", 0],
++      ["cursor, resolving throws (abort)", 9],
++    ];
++
++    it.each(cases)(
++      "a connection that makes no Gmail run (%s, after %i healthy) is charged 0: the healthy ones get the whole budget, 10 polled, the 11th flagged",
++      async (cause, after) => {
++        const r = await rigWithGone(cause, after, true);
++        const calls = await invoke(r);
++
++        // The oracle: 10 healthy connections x (reserve 2 + one list run 2) = 40, exactly the budget.
++        expect(calls.map((call) => call.connectionName)).toEqual(healthyNames.slice(0, 10));
++        expect(calls.every((call) => call.actionId === "gmail.list_history")).toBe(true);
++        expect(charged(calls)).toBe(SUBREQUESTS);
++        expect(leftBeforeEachConnection(calls).map((entry) => entry.left)).toEqual([40, 36, 32, 28, 24, 20, 16, 12, 8, 4]);
++        for (const name of healthyNames.slice(0, 10)) expect((await cursorOf(r, name))!.catch_up, name).toBe(0);
++        expect((await cursorOf(r, "h11"))!.catch_up).toBe(1);
++        expect(await r.watcher.needsCatchUp()).toBe(true);
++      },
++    );
++
++    it.each(causes)(
++      "%s: the runner calls and the total charged are the same as if that connection were not in the list",
++      async (cause) => {
++        const withGone = await invoke(await rigWithGone(cause, 4, true));
++        const without = await invoke(await rigWithGone(cause, 4, false));
++        expect(withGone.map((call) => [call.connectionName, call.actionId])).toEqual(
++          without.map((call) => [call.connectionName, call.actionId]),
++        );
++        expect(charged(withGone)).toBe(charged(without));
++        expect(charged(without)).toBe(SUBREQUESTS);
++      },
++    );
++
++    it("is charged once per connection, not once per run: a connection that makes three runs costs 2 + 3 x 2, and its successor is polled with 32 left", async () => {
++      const names = ["first", "second"];
++      const r = rig(names);
++      for (const [index, name] of names.entries()) {
++        const at = iso(T0 - (10 - index) * MIN);
++        await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++      }
++      // One list run, then one fetch for each of two messages: 3 runs.
++      for (const n of [0, 1]) r.mailboxes.first!.deliver(failed(`Deployment failed for once-${n}`));
++      const calls = await invoke(r);
++      expect(calls.filter((call) => call.connectionName === "first")).toHaveLength(3);
++      expect(leftBeforeEachConnection(calls)).toEqual([
++        { name: "first", left: 40 },
++        { name: "second", left: 32 },
++      ]);
++      // first: 2 + 3 x 2 = 8; second: 2 + 1 x 2 = 4.
++      expect(charged(calls)).toBe(12);
++    });
++  });
++
++  // W2: the run cap alone can leave connections unreached while the units would still pay for them.
++  it("(W2) one connection with plenty of mail uses all 15 runs; later connections still fit in the units but get no run, and are flagged catch_up = 1", async () => {
++    const names = ["big", "later-1", "later-2", "later-3"];
++    const r = rig(names);
++    for (const [index, name] of names.entries()) {
++      const at = iso(T0 - (10 - index) * MIN);
++      await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++    }
++    r.mailboxes.big!.maxPageSize = 8;
++    for (let n = 0; n < 60; n += 1) r.mailboxes.big!.deliver(failed(`Deployment failed for plenty-${n}`));
++
++    const calls = await invoke(r);
++
++    expect(calls).toHaveLength(15);
++    expect(calls.every((call) => call.connectionName === "big")).toBe(true);
++    // The reserve is charged once for the connection: 2 + 15 x 2 = 32. The 8 units left would pay for another
++    // connection (4), so the 15-run cap, not the units, is what stopped the run.
++    expect(charged(calls)).toBe(32);
++    expect(SUBREQUESTS - charged(calls)).toBeGreaterThanOrEqual(4);
++    expect(await cursorOf(r, "big")).toMatchObject({ history_id: "1000", catch_up: 1 });
++    for (const name of names.slice(1)) {
++      expect(await cursorOf(r, name), name).toMatchObject({ history_id: "1000", catch_up: 1 });
++    }
++    expect(await r.watcher.needsCatchUp()).toBe(true);
++  });
++
+   it("(b) first-run get_profile calls are Gmail runs too: ten connections with no cursor are started per invocation, not fifteen", async () => {
+     const names = Array.from({ length: 12 }, (_, index) => `new-${String(index + 1).padStart(2, "0")}`);
+     const r = rig(names);
+@@ -2523,7 +2646,11 @@ describe("failing connections (patch 0015, #96)", () => {
+   describe("a connection the budget did not reach still gets catch_up = 1", () => {
+     const names = Array.from({ length: 16 }, (_, index) => `n${String(index + 1).padStart(2, "0")}`);
+ 
+-    /** 16 idle cursors, n01 the oldest to n16 the newest; each poll costs one run, the budget is 15. */
++    /**
++     * 16 idle cursors, n01 the oldest to n16 the newest. Each poll costs the connection's refresh reserve (2, charged
++     * at its first Gmail run) plus one list run (2) = 4 units, so the 40-unit budget reaches 10 connections. The
++     * 15-run cap is not what stops it: 10 runs are made.
++     */
+     async function sixteen(): Promise<Rig> {
+       const r = rig(names);
+       for (const [index, name] of names.entries()) {
+@@ -2532,11 +2659,12 @@ describe("failing connections (patch 0015, #96)", () => {
+       return r;
+     }
+ 
+-    it("the connection after the 10th is flagged and the rest are not", async () => {
++    it("every connection after the 10th (n11 to n16) is flagged, and the first ten are not", async () => {
+       const r = await sixteen();
+       await runAt(r, T0 + 5 * MIN);
+       expect(r.runner.calls).toHaveLength(10);
+       expect((await cursorOf(r, "n11"))!.catch_up).toBe(1);
++      for (const name of names.slice(11)) expect((await cursorOf(r, name))!.catch_up, name).toBe(1);
+       for (const name of names.slice(0, 10)) expect((await cursorOf(r, name))!.catch_up, name).toBe(0);
+       expect(await r.watcher.needsCatchUp()).toBe(true);
+     });
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Thu, 3 Dec 2026 23:06:42 -0300
+Subject: [PATCH 4/4] 0033 follow-up: charge the refresh reserve at a
+ connection's first Gmail run
+
+---
+ src/server/email-watch/watcher.ts | 16 +++++++++++-----
+ 1 file changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/src/server/email-watch/watcher.ts b/src/server/email-watch/watcher.ts
+index ffde3640..3d733c6a 100644
+--- a/src/server/email-watch/watcher.ts
++++ b/src/server/email-watch/watcher.ts
+@@ -14,7 +14,7 @@ import { classifyMessage } from "./rules.ts";
+ const SUBREQUEST_BUDGET = 40;
+ /** A Gmail action run costs two subrequests: the guarded fetch's uncached DNS lookup, then the request. */
+ const RUN_COST = 2;
+-/** Reserved before a connection's first Gmail run in an invocation, for a possible token refresh. */
++/** Charged once per connection, immediately before its first Gmail run in an invocation, for a possible token refresh. */
+ const REFRESH_RESERVE = 2;
+ /** Hard cap on Gmail runs per invocation, separate from the subrequest budget: whichever runs out first stops the run. */
+ const MAX_ACTION_RUNS = 15;
+@@ -96,13 +96,15 @@ interface Budget {
+   runs: number;
+   /** The most Gmail runs the budget can still pay for. */
+   remaining: number;
++  /** The connection being polled has not made a Gmail run yet, so its REFRESH_RESERVE is still to be charged. */
++  refreshPending: boolean;
+ }
+ 
+ function newBudget(): Budget {
+-  return budgetOf(SUBREQUEST_BUDGET, MAX_ACTION_RUNS);
++  return { ...budgetOf(SUBREQUEST_BUDGET, MAX_ACTION_RUNS), refreshPending: false };
+ }
+ 
+-function budgetOf(units: number, runs: number): Budget {
++function budgetOf(units: number, runs: number): Omit<Budget, "refreshPending"> {
+   return { units, runs, remaining: Math.max(0, Math.min(runs, Math.floor(units / RUN_COST))) };
+ }
+ 
+@@ -150,12 +152,12 @@ export class EmailWatcher {
+     const waiting: string[] = [];
+ 
+     for (const name of this.orderConnections(cursors)) {
+-      // A connection needs its refresh reserve plus one run.
++      // A connection needs room for its refresh reserve plus one run; the reserve is charged only if it makes a run.
+       if (budget.units < REFRESH_RESERVE + RUN_COST || budget.runs <= 0) {
+         if (cursors.has(name)) waiting.push(name);
+         continue;
+       }
+-      spend(budget, REFRESH_RESERVE, 0);
++      budget.refreshPending = true;
+       try {
+         await this.pollConnection(name, cursors.get(name), budget);
+       } catch (error) {
+@@ -442,6 +444,10 @@ export class EmailWatcher {
+ 
+   private async callGmail(budget: Budget, name: string, actionId: string, input: unknown): Promise<GmailReply> {
+     if (budget.remaining <= 0) return { kind: "no_budget" };
++    if (budget.refreshPending) {
++      spend(budget, REFRESH_RESERVE, 0);
++      budget.refreshPending = false;
++    }
+     spend(budget, RUN_COST, 1);
+     let run;
+     try {
+-- 
+2.34.1
+
