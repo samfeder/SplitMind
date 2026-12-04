@@ -41,6 +41,21 @@ if (args[0] === "whoami") {
     fs.writeSync(1, "x".repeat(2 * 1024 * 1024));
     process.exit(0);
   }
+  // FAKE_FLOOD_WHOAMI_AFTER_LOGIN=1: the same flood, but only once a login call has succeeded (the first whoami exits 1).
+  if (process.env.FAKE_FLOOD_WHOAMI_AFTER_LOGIN === "1" && state.loggedIn) {
+    save();
+    fs.writeSync(1, "x".repeat(2 * 1024 * 1024));
+    process.exit(0);
+  }
+  // FAKE_FLOOD_STDERR_ON_WHOAMI=1: wrangler started and wrote 2 MiB to stderr, in numbered 16-byte lines
+  // ("L000000" ... "L131071"), so spawnSync reports ENOBUFS and keeps the first 1 MiB of them.
+  if (process.env.FAKE_FLOOD_STDERR_ON_WHOAMI === "1") {
+    save();
+    let lines = "";
+    for (let i = 0; i < 131072; i++) lines += "L" + String(i).padStart(6, "0") + ".".repeat(8) + "\\n";
+    fs.writeSync(2, lines);
+    process.exit(0);
+  }
   if (args[1] === "--json") {
     // wrangler 4.150: the JSON form exits non-zero when not authenticated.
     if (loggedOut) {
@@ -106,6 +121,23 @@ if (args[0] === "whoami") {
     fs.writeSync(2, "fake wrangler debug log: request body " + value + "\\n");
     fs.writeSync(1, "x".repeat(2 * 1024 * 1024));
     process.exit(0);
+  }
+  // FAKE_PREFIX_FLOOD_ON_PUT=<name> plays a wrangler that echoes only the FIRST 20 characters of the value to stderr
+  // and then writes more than 1 MiB to stdout: spawnSync kills it (ENOBUFS), so stderr holds a cut-off piece of the value.
+  if (process.env.FAKE_PREFIX_FLOOD_ON_PUT === args[2]) {
+    (state.flooded = state.flooded || []).push(value);
+    save();
+    fs.writeSync(2, "fake wrangler debug log: request body " + value.slice(0, 20) + "\\n");
+    fs.writeSync(1, "x".repeat(2 * 1024 * 1024));
+    process.exit(0);
+  }
+  // FAKE_TAIL_ON_PUT=<name> plays a wrangler that exits 1 with stderr ending in the first FAKE_TAIL_LEN (default 12)
+  // characters of the value, with no newline after them: output cut off in the middle of the secret.
+  if (process.env.FAKE_TAIL_ON_PUT === args[2]) {
+    (state.echoed = state.echoed || []).push(value);
+    save();
+    fs.writeSync(2, "fake wrangler: request failed near " + value.slice(0, Number(process.env.FAKE_TAIL_LEN || 12)));
+    process.exit(1);
   }
   // FAKE_ECHO_STDIN_ON_PUT=1 plays a wrangler that logs the request body to stderr and then fails.
   if (process.env.FAKE_ECHO_STDIN_ON_PUT === "1") {
@@ -3237,7 +3269,7 @@ describe("a wrangler that started but failed is not sent to bootstrap (#199)", {
     expect(result.status).not.toBe(0);
     expect(result.stderr).not.toMatch(/bootstrap/i);
     expect(result.stderr).not.toContain("could not start wrangler");
-    expect(result.stderr).toMatch(/not logged in to Cloudflare|failed \(ENOBUFS\)/);
+    expect(result.stderr).toContain("deploy: wrangler whoami --json failed (ENOBUFS)");
   });
 
   describe("A4: a wrangler that cannot be found or run still gets the bootstrap hint", () => {
@@ -3267,6 +3299,288 @@ describe("a wrangler that started but failed is not sent to bootstrap (#199)", {
       expect(result.stderr).toContain("run scripts/bootstrap.sh first");
       expect(result.stderr).not.toMatch(/was not set/);
       expect(readAccount().calls.filter((call) => call.startsWith("secret put"))).toEqual([]);
+    });
+  });
+});
+
+// #210: the spawn-error path of wrangler() forwarded stderr that could hold a cut-off piece of a secret, a whoami that
+// failed to spawn was reported as a login problem, and the generated-secret message dropped the failure code.
+describe("spawn-error hardening (#210)", { timeout: 30_000 }, () => {
+  let healthStub: string;
+  beforeEach(() => {
+    healthStub = join(dir, "health-stub.mjs");
+    writeFileSync(healthStub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}) {
+    return deployWith({ NODE_OPTIONS: `--import=${healthStub}`, ...env });
+  }
+
+  function putNames(): string[] {
+    return readAccount()
+      .calls.filter((call) => call.startsWith("secret put"))
+      .map((call) => call.split(" ")[2]!);
+  }
+
+  const WITHHELD = "(wrangler's output was withheld because it may hold the secret)";
+  const WITHHELD_LINE = /^ {4}\(wrangler's output was withheld because it may hold the secret\)$/gm;
+
+  describe("decision 1: a spawn error on a put with a secret on stdin forwards none of wrangler's stderr", () => {
+    it("A1: a generated admin token put that echoes the first 20 characters and then floods stdout leaks no prefix, and says the output was withheld", () => {
+      const result = run({ ...INTERACTIVE, FAKE_PREFIX_FLOOD_ON_PUT: ADMIN });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(putNames()).toEqual([KEY, ADMIN]);
+      const [token] = (readAccount().flooded ?? []).map((value) => value.replace(/\n$/, ""));
+      expect(token).toMatch(/[A-Za-z0-9+/]{43}=/);
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(token!.slice(0, 20));
+      expect(output).not.toContain(token!.slice(0, 8));
+      expect(result.stderr).toContain(WITHHELD);
+      expect(result.stderr.match(WITHHELD_LINE)).toHaveLength(1);
+      // Wrangler's own words went nowhere either.
+      expect(output).not.toContain("fake wrangler debug log");
+      // The rest of the existing contract holds.
+      expect(result.stderr).toMatch(/admin token was not set/i);
+      expect(result.stderr).not.toMatch(/bootstrap/i);
+    });
+
+    it("A1: the same for a generated encryption key put", () => {
+      const result = run({ ...INTERACTIVE, FAKE_PREFIX_FLOOD_ON_PUT: KEY });
+
+      expect(result.status, result.stderr).toBe(1);
+      const [value] = (readAccount().flooded ?? []).map((v) => v.replace(/\n$/, ""));
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(value!.slice(0, 20));
+      expect(output).not.toContain(value!.slice(0, 8));
+      expect(result.stderr.match(WITHHELD_LINE)).toHaveLength(1);
+      expect(output).not.toContain("fake wrangler debug log");
+    });
+
+    it("A1: the same for secrets taken from the environment", () => {
+      for (const [name, secret] of [
+        [KEY, encryptionKey],
+        [ADMIN, adminToken],
+      ] as const) {
+        const result = run({
+          SPLITMIND_ADMIN_TOKEN: adminToken,
+          SPLITMIND_ENCRYPTION_KEY: encryptionKey,
+          FAKE_PREFIX_FLOOD_ON_PUT: name,
+        });
+
+        expect(result.status, result.stderr).toBe(1);
+        const output = result.stdout + result.stderr;
+        expect(output, name).not.toContain(secret.slice(0, 20));
+        expect(output, name).not.toContain(secret.slice(0, 8));
+        expect(result.stderr, name).toContain(WITHHELD);
+        expect(result.stderr, name).toContain(`wrangler secret put ${name} failed (ENOBUFS)`);
+        expect(result.stderr, name).not.toMatch(/bootstrap/i);
+        setAccount({ calls: [], d1: [], kv: [], secrets: [], secretValues: {}, deployedOrigins: [] });
+      }
+    });
+
+    it("a put that floods and echoes the whole value is withheld too (the earlier #199 leak check still holds)", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey, FAKE_FLOOD_ON_PUT: KEY });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(WITHHELD);
+      expect(result.stdout + result.stderr).not.toContain(encryptionKey.slice(0, 12));
+      expect(result.stdout + result.stderr).not.toContain("fake wrangler debug log");
+    });
+
+    it("a spawn error with no input forwards stderr, capped at its last 64 KiB", () => {
+      // Whoami has no stdin input. The fake writes 2 MiB of numbered 16-byte lines; spawnSync keeps the first 1 MiB
+      // (L000000..L065535). Forwarding the last 64 KiB of that is 4096 lines, so the earliest forwarded line is ~L061440.
+      const result = deployWith({ FAKE_FLOOD_STDERR_ON_WHOAMI: "1" });
+
+      expect(result.stderr).not.toContain(WITHHELD);
+      const indexes = [...result.stderr.matchAll(/^L(\d{6})\.{8}$/gm)].map((match) => Number(match[1]));
+      expect(indexes.length).toBeGreaterThan(4000);
+      expect(indexes.length).toBeLessThanOrEqual(4097);
+      expect(Math.min(...indexes)).toBeGreaterThanOrEqual(61000);
+      expect(Math.max(...indexes)).toBeGreaterThanOrEqual(65000);
+      // The whole stderr is the capped tail plus deploy's own few lines, nowhere near the 1 MiB wrangler wrote.
+      expect(Buffer.byteLength(result.stderr)).toBeGreaterThanOrEqual(65536 - 16);
+      expect(Buffer.byteLength(result.stderr)).toBeLessThan(65536 + 2048);
+      // (On a run that forwards the whole 1 MiB, deploy's own output overflows the harness's buffer and status is null.)
+      expect(result.status).toBe(1);
+    });
+  });
+
+  describe("decision 1: a non-zero exit also redacts a trailing prefix of the secret", () => {
+    const envSecrets = { SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey };
+
+    it("A2: a generated admin token put that exits 1 with stderr ending in the first 12 characters shows [redacted], not the prefix", () => {
+      const result = run({ ...INTERACTIVE, FAKE_TAIL_ON_PUT: ADMIN });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(putNames()).toEqual([KEY, ADMIN]);
+      const [token] = (readAccount().echoed ?? []).map((value) => value.replace(/\n$/, ""));
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(token!.slice(0, 12));
+      // Even a 4-character piece of it is gone: the whole trailing prefix is replaced, not trimmed.
+      expect(output).not.toContain(token!.slice(0, 4));
+      expect(result.stderr).toContain("fake wrangler: request failed near [redacted]");
+      expect(result.stderr).toMatch(/admin token was not set/i);
+      expect(result.stderr).toContain("failed (exit 1)");
+    });
+
+    it("A2: the same for an environment-sourced encryption key, with the surrounding text kept", () => {
+      const result = run({ ...envSecrets, FAKE_TAIL_ON_PUT: KEY });
+
+      expect(result.status, result.stderr).toBe(1);
+      const output = result.stdout + result.stderr;
+      expect(output).not.toContain(encryptionKey.slice(0, 12));
+      expect(output).not.toContain(encryptionKey.slice(0, 4));
+      // The fake writes no newline after the cut-off value, so deploy's own line follows it directly.
+      expect(result.stderr).toMatch(/^fake wrangler: request failed near \[redacted\]/m);
+      expect(result.stderr).toContain(`wrangler secret put ${KEY} failed (exit 1)`);
+      // A non-zero exit still forwards wrangler's words (the withheld line is for spawn errors only).
+      expect(result.stderr).not.toContain(WITHHELD);
+    });
+
+    it("a trailing piece of only 4 characters (the shortest that counts) is redacted", () => {
+      const result = run({ ...envSecrets, FAKE_TAIL_ON_PUT: ADMIN, FAKE_TAIL_LEN: "4" });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toMatch(/^fake wrangler: request failed near \[redacted\]/m);
+      expect(result.stderr).not.toContain(`near ${adminToken.slice(0, 4)}`);
+    });
+
+    it("a trailing piece of 3 characters is below the threshold and is forwarded as written", () => {
+      const result = run({ ...envSecrets, FAKE_TAIL_ON_PUT: ADMIN, FAKE_TAIL_LEN: "3" });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`fake wrangler: request failed near ${adminToken.slice(0, 3)}`);
+      expect(result.stderr).not.toMatch(/near \[redacted\]/);
+    });
+
+    it("the full value is still redacted wherever it appears, and wrangler's other words stay", () => {
+      const result = run({ ...envSecrets, FAKE_ECHO_STDIN_ON_PUT: "1" });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain("fake wrangler debug log: request body [redacted]");
+      expect(result.stdout + result.stderr).not.toContain(encryptionKey);
+    });
+  });
+
+  describe("decision 2/3: a whoami that cannot be read is its own error, not a login problem", () => {
+    const MESSAGE = "deploy: wrangler whoami --json failed (ENOBUFS)";
+
+    function expectCodeNotLogin(result: ReturnType<typeof run>) {
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(MESSAGE);
+      expect(result.stderr).not.toMatch(/rejected/i);
+      expect(result.stderr).not.toMatch(/not logged in/i);
+      expect(result.stderr).not.toMatch(/still not logged in/i);
+      expect(result.stderr).not.toMatch(/bootstrap/i);
+      expect(result.stderr).not.toContain("could not start wrangler");
+      expect(result.stdout).not.toContain("opening a browser");
+      expect(result.stdout).not.toContain("wrangler whoami failed");
+      expect(readAccount().calls).not.toContain("login");
+    }
+
+    it("A3: a whoami that overflows wrangler's output, not interactive, names the code exactly", () => {
+      const result = deployWith({ FAKE_FLOOD_ON_WHOAMI: "1" });
+
+      expectCodeNotLogin(result);
+      expect(readAccount().calls).toEqual(["whoami --json"]);
+    });
+
+    it("A3: the same with CLOUDFLARE_API_TOKEN set: no claim that Cloudflare rejected the token", () => {
+      const result = deployWith({ FAKE_FLOOD_ON_WHOAMI: "1", CLOUDFLARE_API_TOKEN: "fake-cloudflare-token" });
+
+      expectCodeNotLogin(result);
+      expect(result.stderr).not.toContain("CLOUDFLARE_API_TOKEN");
+      expect(readAccount().calls).toEqual(["whoami --json"]);
+    });
+
+    it("A3: the same in an interactive run: no browser login is started", () => {
+      const result = deployWith({ ...INTERACTIVE, FAKE_FLOOD_ON_WHOAMI: "1" });
+
+      expectCodeNotLogin(result);
+      expect(readAccount().calls).toEqual(["whoami --json"]);
+    });
+
+    it("a whoami that overflows its output after a successful login is reported the same way, not as 'still not logged in'", () => {
+      const result = deployWith({ ...INTERACTIVE, FAKE_LOGGED_OUT: "1", FAKE_FLOOD_WHOAMI_AFTER_LOGIN: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(MESSAGE);
+      expect(result.stderr).not.toMatch(/still not logged in/i);
+      expect(readAccount().calls.slice(0, 3)).toEqual(["whoami --json", "login", "whoami --json"]);
+    });
+
+    it("a whoami that ran and exited non-zero is still a login problem (unchanged)", () => {
+      const loggedOut = deployWith({ FAKE_LOGGED_OUT: "1" });
+      expect(loggedOut.status).toBe(1);
+      expect(loggedOut.stderr).toContain("not logged in to Cloudflare");
+      expect(loggedOut.stderr).not.toContain("ENOBUFS");
+
+      const rejected = deployWith({ FAKE_LOGGED_OUT: "1", CLOUDFLARE_API_TOKEN: "fake-cloudflare-token" });
+      expect(rejected.status).toBe(1);
+      expect(rejected.stderr).toContain("Cloudflare rejected CLOUDFLARE_API_TOKEN");
+      expect(rejected.stderr).not.toContain("ENOBUFS");
+    });
+  });
+
+  describe("decision 4: the generated-secret message carries the failure code, never the value", () => {
+    it("A4: a generated admin token put that floods says failed (ENOBUFS) inside the 'was not set' message, then the rotation hint", () => {
+      const result = run({ ...INTERACTIVE, FAKE_FLOOD_ON_PUT: ADMIN });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(
+        `the admin token was not set (wrangler secret put ${ADMIN} failed (ENOBUFS)). Re-run deploy:`,
+      );
+      expect(result.stderr).toContain("rotate the admin token (docs/security.md#rotate-the-admin-token)");
+      const [token] = (readAccount().flooded ?? []).map((value) => value.replace(/\n$/, ""));
+      expect(result.stdout + result.stderr).not.toContain(token!);
+    });
+
+    it("A4: a generated encryption key put that floods says failed (ENOBUFS), with no rotation hint", () => {
+      const result = run({ ...INTERACTIVE, FAKE_FLOOD_ON_PUT: KEY });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(
+        `the encryption key was not set (wrangler secret put ${KEY} failed (ENOBUFS)). Re-run deploy:`,
+      );
+      expect(result.stderr).not.toContain("rotate the admin token");
+    });
+
+    it("a generated put that exits non-zero says failed (exit 1) in the same place", () => {
+      const result = run({ ...INTERACTIVE, FAKE_FAIL_SECRET_PUT: ADMIN });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(
+        `the admin token was not set (wrangler secret put ${ADMIN} failed (exit 1)). Re-run deploy:`,
+      );
+      expect(result.stderr).toContain("rotate the admin token");
+    });
+
+    it("a generated put that exits non-zero while echoing a trailing prefix still carries only the code", () => {
+      const result = run({ ...INTERACTIVE, FAKE_TAIL_ON_PUT: KEY });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(
+        `the encryption key was not set (wrangler secret put ${KEY} failed (exit 1)). Re-run deploy:`,
+      );
+      const [value] = (readAccount().echoed ?? []).map((v) => v.replace(/\n$/, ""));
+      expect(result.stdout + result.stderr).not.toContain(value!.slice(0, 12));
+    });
+
+    it("a wrangler that cannot be found still gets its bootstrap hint, not the 'was not set' message", () => {
+      const result = run({ ...INTERACTIVE, FAKE_BREAK_AFTER_SECRET_LIST: "1" });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("could not start wrangler");
+      expect(result.stderr).not.toMatch(/was not set/);
+    });
+
+    it("the stale comment near putGenerated no longer says wrangler 'never started'", () => {
+      const source = readFileSync(join(repo, "scripts/deploy.ts"), "utf8");
+
+      expect(source.includes("wrangler never started"), "comment still says 'wrangler never started'").toBe(false);
+      expect(source.includes("could not be found or run"), "comment should say 'could not be found or run'").toBe(true);
     });
   });
 });
