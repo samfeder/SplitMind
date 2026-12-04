@@ -64,21 +64,19 @@ The script prints each step:
 7. **Deploy.** The first time, wrangler may ask to register a `workers.dev` subdomain for the account. The script
    then reads the Worker's URL from wrangler, sets it as `OOMOL_CONNECT_ORIGIN` and deploys again. Until that
    second pass the Worker answers every request with 503, so it is never reachable half-configured.
-8. **Secrets.** If the admin token or encryption key is not set, the script stops at wrangler's prompt for each.
-   For each one, run this in **another** terminal and paste its output at the prompt:
+8. **Secrets.** If the admin token or encryption key is not set, the script generates each one (32 random bytes,
+   base64) and stores it as a Worker secret. There is nothing to paste. Secrets that are already set are never
+   changed. Generation needs a real terminal on both ends: if stdout is piped (`| tee log`) or redirected, the script
+   stops with "run deploy in a terminal to generate them, or set" the env vars, and generates nothing. In a script or CI, set `SPLITMIND_ADMIN_TOKEN` and `SPLITMIND_ENCRYPTION_KEY` instead.
 
-   ```bash
-   openssl rand -base64 32
-   ```
+   - `OOMOL_CONNECT_ADMIN_TOKEN` signs you in to the Web Console and approves Claude's OAuth consent. The script
+     prints it **once**, after it is stored. **Save it in your password manager right then**: it is not shown again.
+   - `OOMOL_CONNECT_ENCRYPTION_KEY` encrypts every stored credential. The script never shows it. If it is ever lost,
+     stored credentials cannot be recovered and every account must be reconnected. A 32-byte base64 key takes the
+     fast HKDF path ([patch 0001](../../patches/README.md)).
 
-   - `OOMOL_CONNECT_ADMIN_TOKEN` signs you in to the Web Console and approves Claude's OAuth consent. Keep it in
-     your password manager too.
-   - `OOMOL_CONNECT_ENCRYPTION_KEY` encrypts every stored credential. **Save it in your password manager before
-     pasting it.** If it is lost, stored credentials cannot be recovered and every account must be reconnected.
-     Paste the `openssl` output exactly: a 32-byte base64 key takes the fast HKDF path
-     ([patch 0001](../../patches/README.md)); anything else falls back to slow PBKDF2.
-
-   The script never sees, prints or stores either value. Never paste them into a chat, an issue or a commit.
+   Neither value is written to a file or passed on a command line. Never paste the token into a chat, an issue or a
+   commit.
 9. **Health check.** `GET <origin>/health` must return `{"ok":true}`.
 
 Then open the printed URL in a browser and sign in with the admin token.

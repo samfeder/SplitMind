@@ -1,5 +1,5 @@
 // Deploys SplitMind's OpenConnector Worker to the Cloudflare account wrangler is logged in to. Safe to re-run: it
-// finds the D1 database and KV namespaces it created before, and only asks for secrets that are not set yet.
+// finds the D1 database and KV namespaces it created before, and only sets secrets that are not set yet.
 //
 // Usage: node scripts/deploy.ts [--name <worker-name>] [--origin <url>] [--render-only] [--dry-run] [--allow-dirty]
 //
@@ -10,12 +10,13 @@
 //   --allow-dirty  Deploy even though the SplitMind tree has uncommitted changes (version.json then says dirty).
 //
 // Steps: check wrangler login -> create or find D1 + two KV namespaces -> render wrangler.local.jsonc -> apply D1
-// migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets (you paste
-// them) -> GET /health.
-// Account-specific state (resource ids, origin) is saved to splitmind.local.json, which git ignores. Secrets are
-// never read, printed or stored by this script: wrangler prompts for them directly.
+// migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets -> GET /health.
+// Missing secrets come first from SPLITMIND_ADMIN_TOKEN / SPLITMIND_ENCRYPTION_KEY. Any still missing are generated
+// when stdin and stdout are both terminals: the encryption key is never shown, the admin token is shown once.
+// Account-specific state (resource ids, origin) is saved to splitmind.local.json, which git ignores. Secret values
+// go to wrangler on stdin only, with its logs sanitized, and are never stored by this script.
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -161,7 +162,9 @@ function wrangler(
     throw new Error(`could not start wrangler (${command}: ${result.error.message}); run scripts/bootstrap.sh first`);
   }
   if (result.status !== 0) {
-    if (!options.interactive) process.stderr.write(result.stderr ?? "");
+    // A secret passed as `input` must never reach the terminal, even if wrangler were to echo it back.
+    const stderr = result.stderr ?? "";
+    if (!options.interactive) process.stderr.write(options.input ? stderr.split(options.input).join("[redacted]") : stderr);
     throw new Error(`wrangler ${args.slice(0, 3).join(" ")} failed (exit ${result.status})`);
   }
   return result.stdout ?? "";
@@ -516,28 +519,81 @@ function ensureSecrets(): void {
     return [{ name, source, value }];
   });
   for (const { name, source, value } of fromEnv) {
-    wrangler(["secret", "put", name, "--config", "wrangler.local.jsonc"], { cwd: engine, input: value });
+    putSecret(name, value);
     console.log(`    ${name}: set from ${source}`);
   }
   missing = missing.filter((name) => !fromEnv.some((secret) => secret.name === name));
   if (missing.length === 0) return;
   const commands = missing.map((name) => `  (cd vendor/open-connector && npx wrangler secret put ${name} --config wrangler.local.jsonc)`);
-  if (!process.stdin.isTTY) {
+  if (!isInteractive()) {
     console.error(
-      `deploy: secrets not set: ${missing.join(", ")}. Run these in a terminal, or set ` +
-        `${missing.map((name) => secretSources[name]).join(" and ")} in the environment, then re-run this script:`,
+      `deploy: secrets not set: ${missing.join(", ")}; run deploy in a terminal to generate them, or set ` +
+        `${missing.map((name) => secretSources[name]).join(" and ")} in the environment, then re-run this script. ` +
+        "Or set them by hand:",
     );
     console.error(commands.join("\n"));
     throw new Error("missing secrets");
   }
-  for (const name of missing) {
-    console.log(`\n    ${name} is not set.`);
-    console.log("    In another terminal run `openssl rand -base64 32` and paste the output at the prompt below.");
+  // Encryption key first: if the admin token's put fails, the key is already stored and a re-run only makes a new token.
+  for (const name of requiredSecrets.slice().reverse().filter((secret) => missing.includes(secret))) {
+    const value = randomBytes(32).toString("base64");
+    const problem = secretProblem(name, value);
+    if (problem) throw new Error(`generated ${name} ${problem}`);
+    putGenerated(name, value);
     if (name === "OOMOL_CONNECT_ENCRYPTION_KEY") {
-      console.log("    Save this one in your password manager first: if it is lost, stored credentials cannot be recovered.");
-      console.log("    Use the openssl output exactly. A 32-byte base64 key takes the fast HKDF path (ADR-0001).");
+      console.log(
+        `    ${name}: generated and stored as a Worker secret (not shown). If it is ever lost, reconnect your accounts; see docs/security.md.`,
+      );
+    } else {
+      // Printed only now that the put has succeeded, and only here.
+      console.log("\n    Admin token (shown once; save it in your password manager now):\n");
+      console.log(`        ${value}\n`);
+      console.log("    You need it to sign in to the Web Console and /setup/, and to approve Claude's consent page.");
     }
-    wrangler(["secret", "put", name, "--config", "wrangler.local.jsonc"], { cwd: engine, interactive: true });
+  }
+}
+
+/**
+ * True when a person can see this run: stdin and stdout are both terminals (a piped stdout could be logged, and the
+ * admin token is printed). SPLITMIND_TEST_INTERACTIVE=1 is honoured only with the fake wrangler (SPLITMIND_WRANGLER).
+ */
+export function isInteractive(
+  env: NodeJS.ProcessEnv = process.env,
+  stdinIsTTY: boolean | undefined = process.stdin.isTTY,
+  stdoutIsTTY: boolean | undefined = process.stdout.isTTY,
+): boolean {
+  if (stdinIsTTY === true && stdoutIsTTY === true) return true;
+  return env.SPLITMIND_TEST_INTERACTIVE === "1" && Boolean(env.SPLITMIND_WRANGLER);
+}
+
+/** Pipes a secret to wrangler on stdin, with wrangler's debug log sanitized so the request body is never written. */
+function putSecret(name: string, value: string): void {
+  wrangler(["secret", "put", name, "--config", "wrangler.local.jsonc"], {
+    cwd: engine,
+    input: value,
+    env: { WRANGLER_LOG_SANITIZE: "true" },
+  });
+}
+
+/**
+ * Stores a generated secret through wrangler's stdin. The thrown message names the secret, never the value: it is
+ * built here, and wrangler() redacts the value from any stderr it forwards.
+ */
+function putGenerated(name: string, value: string): void {
+  try {
+    putSecret(name, value);
+  } catch (error) {
+    // wrangler never started: keep its hint (it names the command, not the value).
+    if ((error as Error).message.startsWith("could not start wrangler")) throw error;
+    const rotate =
+      name === "OOMOL_CONNECT_ADMIN_TOKEN"
+        ? " If a re-run says the secrets are all set, the put may have landed anyway: rotate the admin token (docs/security.md#rotate-the-admin-token)."
+        : "";
+    throw new Error(
+      `the ${name === "OOMOL_CONNECT_ADMIN_TOKEN" ? "admin token" : "encryption key"} was not set (wrangler secret put ${name} failed). ` +
+        "Re-run deploy: it generates a new value for each secret that is still missing and keeps the ones already set." +
+        rotate,
+    );
   }
 }
 
