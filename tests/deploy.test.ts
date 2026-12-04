@@ -46,8 +46,21 @@ if (args[0] === "whoami") {
 } else if (key === "secret list --config") {
   console.log(JSON.stringify(state.secrets.map((name) => ({ name, type: "secret_text" }))));
 } else if (args[0] === "secret" && args[1] === "put") {
+  // FAKE_FAIL_SECRET_PUT=<name> makes the put for that secret fail (the call is still recorded).
+  if (process.env.FAKE_FAIL_SECRET_PUT === args[2]) {
+    save();
+    console.error("fake wrangler: secret put " + args[2] + " failed");
+    process.exit(1);
+  }
+  // A put with nothing on stdin fails at once, as it must not wait for a hidden prompt nobody will answer.
+  const value = fs.readFileSync(0, "utf8");
+  if (value === "") {
+    save();
+    console.error("fake wrangler: secret put " + args[2] + " got no value on stdin");
+    process.exit(1);
+  }
   state.secrets.push(args[2]);
-  state.secretValues[args[2]] = fs.readFileSync(0, "utf8");
+  state.secretValues[args[2]] = value;
 } else {
   console.error("fake wrangler: unexpected " + args.join(" "));
   process.exit(9);
@@ -1657,5 +1670,309 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       expect(text).not.toContain("Version Fixture Person");
       expect(text).not.toContain("person@fixture.example");
     });
+  });
+});
+
+// Interactive runs set this seam (spec #64 decision 8) because spawnSync cannot give the script a TTY. Nothing is typed:
+// a put that gets no value on stdin fails in the fake wrangler at once, so the old hidden-prompt path cannot hang.
+const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
+const ADMIN = "OOMOL_CONNECT_ADMIN_TOKEN";
+const KEY = "OOMOL_CONNECT_ENCRYPTION_KEY";
+const KEY_NOTICE =
+  "    OOMOL_CONNECT_ENCRYPTION_KEY: generated and stored as a Worker secret (not shown). If it is ever lost, reconnect your accounts; see docs/security.md.";
+
+// A secret scanner-safe stand-in for an existing secret's value.
+const existingKey = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 11 + 3) % 256)).toString("base64");
+
+describe("deploy generates its own secrets (#64)", { timeout: 30_000 }, () => {
+  // Replaces fetch so the health check at the end answers at once instead of retrying a made-up workers.dev host.
+  let healthStub: string;
+  beforeEach(() => {
+    healthStub = join(dir, "health-stub.mjs");
+    writeFileSync(healthStub, 'globalThis.fetch = async () => new Response(\'{"ok":true}\', { status: 200 });\n');
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}) {
+    return deployWith({ NODE_OPTIONS: `--import=${healthStub}`, ...env });
+  }
+
+  function puts(): string[] {
+    return readAccount()
+      .calls.filter((call) => call.startsWith("secret put"))
+      .map((call) => call.split(" ")[2]!);
+  }
+
+  function seed(secrets: Record<string, string>): void {
+    setAccount({ ...readAccount(), secrets: Object.keys(secrets), secretValues: { ...secrets } });
+  }
+
+  // Both generated values are 32 random bytes in canonical base64, and the sanity bar secretProblem sets.
+  function expectRandom32(value: string | undefined): void {
+    expect(value).toBeDefined();
+    const text = value!.replace(/\n$/, "");
+    expect(text).toMatch(/^[A-Za-z0-9+/]{43}=$/);
+    expect(Buffer.from(text, "base64")).toHaveLength(32);
+    expect(Buffer.from(text, "base64").toString("base64")).toBe(text);
+  }
+
+  function generated(name: string): string {
+    const value = readAccount().secretValues[name];
+    expect(value, `${name} was never put`).toBeDefined();
+    return value!.replace(/\n$/, "");
+  }
+
+  function count(text: string, needle: string): number {
+    return text.split(needle).length - 1;
+  }
+
+  it("with both missing, puts the key then the admin token, each a fresh 32-byte base64 value on stdin, never argv", () => {
+    const result = run(INTERACTIVE);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(puts()).toEqual([KEY, ADMIN]);
+    const state = readAccount();
+    expect(Object.keys(state.secretValues).sort()).toEqual([ADMIN, KEY]);
+    expectRandom32(state.secretValues[KEY]);
+    expectRandom32(state.secretValues[ADMIN]);
+    expect(generated(KEY)).not.toBe(generated(ADMIN));
+    // Argv holds names and flags only.
+    for (const call of state.calls) {
+      expect(call).not.toContain(generated(KEY));
+      expect(call).not.toContain(generated(ADMIN));
+    }
+    expect(state.calls).toContain(`secret put ${KEY} --config wrangler.local.jsonc`);
+    expect(state.calls).toContain(`secret put ${ADMIN} --config wrangler.local.jsonc`);
+    // No pasted openssl value is asked for any more.
+    expect(result.stdout).not.toContain("openssl rand");
+  });
+
+  it("prints the admin token exactly once, in the pinned block, and never the encryption key", () => {
+    const result = run(INTERACTIVE);
+
+    expect(result.status, result.stderr).toBe(0);
+    const token = generated(ADMIN);
+    const key = generated(KEY);
+    expectRandom32(token);
+    expect(count(result.stdout, token)).toBe(1);
+    expect(count(result.stderr, token)).toBe(0);
+    expect(result.stdout).toContain(
+      [
+        "",
+        "",
+        "    Admin token (shown once; save it in your password manager now):",
+        "",
+        `        ${token}`,
+        "",
+        "    You need it to sign in to the Web Console and /setup/, and to approve Claude's consent page.",
+        "",
+      ].join("\n"),
+    );
+    for (const output of [result.stdout, result.stderr]) expect(output).not.toContain(key);
+    // Not even a fragment of it.
+    for (const output of [result.stdout, result.stderr]) expect(output).not.toContain(key.slice(0, 20));
+  });
+
+  it("prints one line saying the key was generated and stored, after its put", () => {
+    const result = run(INTERACTIVE);
+
+    expect(result.status, result.stderr).toBe(0);
+    const lines = result.stdout.split("\n");
+    expect(lines.filter((line) => line === KEY_NOTICE)).toHaveLength(1);
+    expect(lines.filter((line) => line.includes("generated and stored"))).toHaveLength(1);
+    // Key first, then the admin token block.
+    expect(result.stdout.indexOf(KEY_NOTICE)).toBeLessThan(result.stdout.indexOf("Admin token (shown once"));
+  });
+
+  it("never writes a generated value to any file in the checkout, including splitmind.local.json and wrangler.local.jsonc", () => {
+    const result = run(INTERACTIVE);
+
+    expect(result.status, result.stderr).toBe(0);
+    const values = [generated(KEY), generated(ADMIN)];
+    values.forEach((value) => expectRandom32(value));
+    expect(existsSync(join(checkout, "splitmind.local.json"))).toBe(true);
+    expect(existsSync(join(engine, "wrangler.local.jsonc"))).toBe(true);
+    const walk = (folder: string): string[] =>
+      spawnSync("find", [folder, "-type", "f", "-not", "-path", "*/.git/*"], { encoding: "utf8" })
+        .stdout.split("\n")
+        .filter(Boolean);
+    const files = walk(dir).filter((path) => path !== account && path !== wrangler && path !== healthStub);
+    expect(files.length).toBeGreaterThan(5);
+    for (const path of files) {
+      const text = readFileSync(path, "latin1");
+      for (const value of values) expect(text, path).not.toContain(value);
+    }
+  });
+
+  it("generates different values on each run (randomness is used)", () => {
+    const first = run(INTERACTIVE);
+    expect(first.status, first.stderr).toBe(0);
+    const firstValues = [generated(KEY), generated(ADMIN)];
+    setAccount({ ...readAccount(), secrets: [], secretValues: {} });
+
+    const second = run(INTERACTIVE);
+
+    expect(second.status, second.stderr).toBe(0);
+    expectRandom32(generated(KEY));
+    expect(generated(KEY)).not.toBe(firstValues[0]);
+    expect(generated(ADMIN)).not.toBe(firstValues[1]);
+  });
+
+  it("with only the admin token missing, puts only it and leaves the existing key alone", () => {
+    seed({ [KEY]: existingKey });
+
+    const result = run(INTERACTIVE);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(puts()).toEqual([ADMIN]);
+    const state = readAccount();
+    expect(state.secretValues[KEY]).toBe(existingKey);
+    expectRandom32(state.secretValues[ADMIN]);
+    expect(count(result.stdout, generated(ADMIN))).toBe(1);
+    expect(result.stdout).not.toContain(KEY_NOTICE);
+    expect(result.stdout).not.toContain(existingKey);
+  });
+
+  it("with only the key missing, puts only it, prints the notice and no admin token", () => {
+    seed({ [ADMIN]: adminToken });
+
+    const result = run(INTERACTIVE);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(puts()).toEqual([KEY]);
+    const state = readAccount();
+    expect(state.secretValues[ADMIN]).toBe(adminToken);
+    expectRandom32(state.secretValues[KEY]);
+    expect(result.stdout.split("\n")).toContain(KEY_NOTICE);
+    expect(result.stdout).not.toContain("Admin token (shown once");
+    for (const output of [result.stdout, result.stderr]) {
+      expect(output).not.toContain(generated(KEY));
+      expect(output).not.toContain(adminToken);
+    }
+  });
+
+  it("with both present, changes nothing and prints nothing secret", () => {
+    seed({ [KEY]: existingKey, [ADMIN]: adminToken });
+
+    const result = run(INTERACTIVE);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(puts()).toEqual([]);
+    expect(readAccount().secretValues).toEqual({ [KEY]: existingKey, [ADMIN]: adminToken });
+    expect(result.stdout).toContain("secrets: all set");
+    expect(result.stdout).not.toContain("Admin token (shown once");
+    expect(result.stdout).not.toContain("generated and stored");
+  });
+
+  it("uses environment values and generates nothing when both are given", () => {
+    const result = run({ ...INTERACTIVE, SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(puts().sort()).toEqual([ADMIN, KEY]);
+    expect(readAccount().secretValues).toEqual({ [ADMIN]: adminToken, [KEY]: encryptionKey });
+    expect(result.stdout).toContain("OOMOL_CONNECT_ADMIN_TOKEN: set from SPLITMIND_ADMIN_TOKEN");
+    expect(result.stdout).not.toContain("Admin token (shown once");
+    expect(result.stdout).not.toContain("generated and stored");
+    for (const output of [result.stdout, result.stderr]) {
+      expect(output).not.toContain(adminToken);
+      expect(output).not.toContain(encryptionKey);
+    }
+  });
+
+  it("generates only what the environment leaves out: key from the environment, admin token generated", () => {
+    const result = run({ ...INTERACTIVE, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
+
+    expect(result.status, result.stderr).toBe(0);
+    const state = readAccount();
+    expect(state.secretValues[KEY]).toBe(encryptionKey);
+    expectRandom32(state.secretValues[ADMIN]);
+    expect(state.secretValues[ADMIN]).not.toBe(adminToken);
+    expect(count(result.stdout, generated(ADMIN))).toBe(1);
+    expect(result.stdout).not.toContain("generated and stored");
+    expect(result.stdout).not.toContain(encryptionKey);
+  });
+
+  it("still refuses a bad environment value, generating nothing", () => {
+    const shortKey = Buffer.from("sixteen byte key").toString("base64");
+
+    const result = run({ ...INTERACTIVE, SPLITMIND_ENCRYPTION_KEY: shortKey });
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("SPLITMIND_ENCRYPTION_KEY must be exactly 32 bytes in base64");
+    expect(puts()).toEqual([]);
+    expect(readAccount().secrets).toEqual([]);
+  });
+
+  it("when not interactive, generates and puts nothing and says how to proceed", () => {
+    const result = run({ SPLITMIND_TEST_INTERACTIVE: undefined });
+
+    expect(result.status).toBe(1);
+    expect(puts()).toEqual([]);
+    expect(readAccount().secrets).toEqual([]);
+    expect(result.stderr).toContain("secrets not set: OOMOL_CONNECT_ADMIN_TOKEN, OOMOL_CONNECT_ENCRYPTION_KEY");
+    expect(result.stderr).toContain(
+      "run deploy in a terminal to generate them, or set SPLITMIND_ADMIN_TOKEN and SPLITMIND_ENCRYPTION_KEY",
+    );
+    for (const name of [ADMIN, KEY]) {
+      expect(result.stderr).toContain(`(cd vendor/open-connector && npx wrangler secret put ${name} --config wrangler.local.jsonc)`);
+    }
+    expect(result.stdout).not.toContain("Admin token (shown once");
+    expect(result.stdout).not.toContain("generated and stored");
+    expect(result.stderr).not.toMatch(/[A-Za-z0-9+/]{43}=/);
+  });
+
+  it("treats only SPLITMIND_TEST_INTERACTIVE=1 as interactive: any other value stays non-interactive", () => {
+    const result = run({ SPLITMIND_TEST_INTERACTIVE: "0" });
+
+    expect(result.status).toBe(1);
+    expect(puts()).toEqual([]);
+    expect(result.stderr).toContain("run deploy in a terminal to generate them");
+  });
+
+  it("when the admin put fails: exits non-zero, the key was set, and the token is never printed", () => {
+    const result = run({ ...INTERACTIVE, FAKE_FAIL_SECRET_PUT: ADMIN });
+
+    expect(result.status).not.toBe(0);
+    expect(puts()).toEqual([KEY, ADMIN]);
+    const state = readAccount();
+    expectRandom32(state.secretValues[KEY]);
+    expect(state.secretValues[ADMIN]).toBeUndefined();
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain("Admin token (shown once");
+    expect(output).not.toContain(generated(KEY));
+    // No generated secret of any kind reached the terminal.
+    expect(output).not.toMatch(/[A-Za-z0-9+/]{43}=/);
+    expect(result.stderr).toMatch(/admin token was not set/i);
+    expect(result.stderr).not.toContain("Health check");
+    // The key is already stored, so the notice is true.
+    expect(result.stdout.split("\n")).toContain(KEY_NOTICE);
+  });
+
+  it("re-running after a failed admin put keeps the stored key and generates a new admin token", () => {
+    const failed = run({ ...INTERACTIVE, FAKE_FAIL_SECRET_PUT: ADMIN });
+    expect(failed.status).not.toBe(0);
+    const keyAfterFailure = generated(KEY);
+    expectRandom32(keyAfterFailure);
+
+    const again = run(INTERACTIVE);
+
+    expect(again.status, again.stderr).toBe(0);
+    expect(puts()).toEqual([KEY, ADMIN, ADMIN]);
+    expect(generated(KEY)).toBe(keyAfterFailure);
+    expectRandom32(generated(ADMIN));
+    expect(count(again.stdout, generated(ADMIN))).toBe(1);
+    expect(again.stdout).not.toContain(KEY_NOTICE);
+  });
+
+  it("when the key put fails: exits non-zero, no admin put is attempted, and nothing generated is printed", () => {
+    const result = run({ ...INTERACTIVE, FAKE_FAIL_SECRET_PUT: KEY });
+
+    expect(result.status).not.toBe(0);
+    // The key comes first, and is attempted; the admin token waits behind it.
+    expect(puts()).toEqual([KEY]);
+    expect(readAccount().secrets).toEqual([]);
+    const output = result.stdout + result.stderr;
+    expect(output).not.toContain("Admin token (shown once");
+    expect(output).not.toContain("generated and stored");
+    expect(output).not.toMatch(/[A-Za-z0-9+/]{43}=/);
   });
 });
