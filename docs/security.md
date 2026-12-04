@@ -28,9 +28,10 @@ SplitMind runs on your own Cloudflare account. No one else runs it for you and n
 Worker secret `OOMOL_CONNECT_ENCRYPTION_KEY`. If that secret is 32 random bytes in base64 (the output of
 `openssl rand -base64 32`), the Worker derives the AES key with HKDF-SHA-256 and writes records that start with
 `enc:worker:v2:` ([patch 0001](../patches/README.md)). Any other value is treated as a passphrase, stretched with
-PBKDF2 (100,000 rounds) and written as `enc:worker:v1:`. Old v1 records still decode. Only the non-interactive deploy path (the
-`SPLITMIND_ENCRYPTION_KEY` environment variable) checks for the 32-byte form. The interactive `wrangler secret put` prompt
-that deploy opens accepts any value, so paste the `openssl` output exactly.
+PBKDF2 (100,000 rounds) and written as `enc:worker:v1:`. Old v1 records still decode. On a first deploy, the script
+generates the key itself (32 random bytes in base64) and stores it without showing it; a value from the
+`SPLITMIND_ENCRYPTION_KEY` environment variable is checked for the 32-byte form. Only a key you set by hand with
+`wrangler secret put` can be any value, so paste the `openssl` output exactly if you do.
 
 **Limits of the encryption.**
 
