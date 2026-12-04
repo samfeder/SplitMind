@@ -16,10 +16,11 @@ SplitMind runs on your own Cloudflare account. No one else runs it for you and n
 | Each account's OAuth tokens or API token, and its profile (nickname, address, workspace) | D1, `connections` | Yes |
 | The OAuth app's client secret (Gmail, Slack) | D1, `oauth_client_configs` | Yes |
 | Sign-in state in the middle of a connection | D1, `oauth_states` and pending requests | Yes |
+| Completed responses of idempotent actions | D1, `idempotency_records.response_value` | Yes |
 | Runtime tokens (Claude Code, and the key behind each Claude grant) | D1, `runtime_tokens` | No. Only a SHA-256 hash is stored, never the token. |
 | Run log: action, time, outcome, redacted input and output | D1, `runs` | No. Redacted and cut short instead. |
-| Email watch: sender domain, subject, category (off by default) | D1, `email_watch_*` | No. Subjects are redacted and kept 14 days or less. |
-| Claude's OAuth grants | KV, `OAUTH_KV` | Not verified in this repo. The OAuth library owns this store. |
+| Email watch: sender domain, subject, category (off by default) | D1, `email_watch_*` | No. Subjects are stored as plain text, cut to 200 characters, with runs of 4 or more digits masked. Kept 14 days or less. |
+| Claude's OAuth grants | KV, `OAUTH_KV` | Partly. The OAuth library (`@cloudflare/workers-oauth-provider` 1.2.3) stores tokens only as hashes and encrypts each grant's props, which hold the backing runtime token, with AES-GCM under a key wrapped by the token. |
 | Downloaded attachments and other transit files | KV, `TRANSIT_FILES` | No. They are deleted after 1 hour. |
 | Admin token, encryption key | Worker secrets | Held by Cloudflare as secrets, not in D1 or KV. |
 
@@ -27,8 +28,9 @@ SplitMind runs on your own Cloudflare account. No one else runs it for you and n
 Worker secret `OOMOL_CONNECT_ENCRYPTION_KEY`. If that secret is 32 random bytes in base64 (the output of
 `openssl rand -base64 32`), the Worker derives the AES key with HKDF-SHA-256 and writes records that start with
 `enc:worker:v2:` ([patch 0001](../patches/README.md)). Any other value is treated as a passphrase, stretched with
-PBKDF2 (100,000 rounds) and written as `enc:worker:v1:`. Old v1 records still decode. The deploy script accepts only the
-32-byte form.
+PBKDF2 (100,000 rounds) and written as `enc:worker:v1:`. Old v1 records still decode. Only the non-interactive deploy path (the
+`SPLITMIND_ENCRYPTION_KEY` environment variable) checks for the 32-byte form. The interactive `wrangler secret put` prompt
+that deploy opens accepts any value, so paste the `openssl` output exactly.
 
 **Limits of the encryption.**
 
@@ -67,7 +69,7 @@ named actions, to `@read`, and to chosen connections. Only a hash is stored. Tre
 secret ([Claude setup](claude.md)).
 
 **What every caller shares.** The deployment's own policy applies to all of them: no raw proxies, only the providers in
-`OOMOL_CONNECT_ALLOWED_ACTIONS`, five Gmail settings writes blocked, and a write must name an account
+`OOMOL_CONNECT_ALLOWED_ACTIONS`, five Gmail settings writes blocked, and a write must name an account (while no connection is named `default`)
 ([guardrails](guardrails.md)). You can also mark single connections read-only for every caller
 ([guardrails, section 5](guardrails.md#5-read-only-accounts-e64)).
 
@@ -90,10 +92,12 @@ call SplitMind. SplitMind cannot tell an instruction from data, so it limits wha
 - Read-only is the default grant. It cannot send, post, change or delete, and a later relabel of an action to `write`
   takes effect at once.
 - A grant can name its accounts, so an injected instruction in one account cannot touch the others.
-- A write that names no account fails, so a call cannot fall through to a default account
+- A write that names no account fails, so a call cannot fall through to a default account, as long as you have not
+  named a connection `default`
   ([guardrails, section 2](guardrails.md#2-writes-must-name-an-account-decision-8-e61)).
 - No raw proxies, no triggers, and only the listed providers, whatever the grant says.
 - Every call is in the run log with the token that made it, so you can see afterward what ran.
+- The consent page is the only place that grants scope, and it needs the admin token, so injection cannot widen a grant.
 
 **What does not**
 
@@ -102,16 +106,15 @@ call SplitMind. SplitMind cannot tell an instruction from data, so it limits wha
 - Read only still reads. Injected text can have Claude read private data into the chat. What happens next depends on
   the other tools Claude has, which SplitMind does not control.
 - Read only trusts the catalog's `read` labels. A wrong label is a hole. Patches 0019 and 0020 fix the known ones.
-  The `call_tool` and `execute_tool` pass-throughs are not fully audited (#134).
 - SplitMind asks for no confirmation per action. Any approval prompt is Claude's own.
-- The consent page is the only place that grants scope, and it needs the admin token, so injection cannot widen a grant.
 
 ### A stolen admin token
 
 **What limits the damage today.** The token is a Worker secret, never stored in D1 or KV. A wrong token on the consent
 page is logged as a warning that names no token, address or client. The cookie is HttpOnly and SameSite=Strict. The
-deployment's policy (allowed providers, blocked proxies, blocked actions) lives in Worker variables. I found no admin
-endpoint that edits them. Not verified beyond that search.
+deployment's policy (allowed providers, blocked proxies, blocked actions) lives in Worker variables, which the admin token
+cannot change. The Web Console's runtime policy (`PUT /api/runtime-policy`) is checked as a further layer after the
+deployment policy, so it can only narrow it.
 
 **What does not.** With the token, an attacker can connect accounts, mint runtime tokens with any scope, approve their
 own Claude grant, and run any allowed action as your accounts. Runtime tokens and grants made earlier keep working after
@@ -144,7 +147,8 @@ npm dependencies run with the same access as SplitMind's own.
   ([patch list](../patches/README.md)).
 - `/version.json` on your origin lists the SplitMind commit, the pinned upstream commit and each patch's SHA-256, so you
   can check what is running after a deploy.
-- The repository runs CodeQL, OpenSSF Scorecard and Dependabot for npm packages and GitHub Actions.
+- The repository runs CodeQL, OpenSSF Scorecard and Dependabot for this repository's npm packages and GitHub Actions.
+  Dependabot watches only the repository root, not the npm dependencies under `vendor/`.
 - Deploy refuses to run on a dirty tree unless you pass `--allow-dirty`, and then `version.json` says so.
 
 **What does not.** There is no sandbox between upstream code and your secrets. A bad upstream release you pull in would
@@ -187,7 +191,7 @@ Cloudflare's decision; not verified here. To keep less, turn off `observability`
 ## Runbooks
 
 Run the Wrangler commands from the repository root. `npm run deploy` renders `vendor/open-connector/wrangler.local.jsonc`
-first, so run it once if that file is missing. Type secrets at the prompt. Never put them on a command line.
+first, so run `npm run deploy -- --render-only` once if that file is missing. It writes the file and stops. Type secrets at the prompt. Never put them on a command line.
 
 ### Rotate the admin token
 
@@ -211,28 +215,46 @@ Do this on a schedule, when a person who knew it leaves, or at once if you think
 
 ### Rotate the encryption key
 
-**Stored credentials cannot be re-encrypted. Rotating the key means reconnecting every account.** The code has one key,
-no key id and no re-encrypt step, and I found no command or endpoint that decodes with an old key and writes with a
-new one. A record written under the old key fails to decrypt under the new one.
+> This procedure has not been run end to end yet. Try it on a scratch deployment first. Tracking issue:
+> https://github.com/samfeder/SplitMind/issues/ROTATE
 
-Rotate only when you must. If you have lost the old key, the stored credentials are gone and you do the same steps.
+**In-place rotation is not supported on Cloudflare.** Upstream's `runtime:data rotate-key` (with
+`OOMOL_CONNECT_NEW_ENCRYPTION_KEY`) re-encodes stored data, but covers only the Node server on SQLite or Postgres. See
+"Reset And Key Rotation" in upstream's `docs/credentials.md`. On D1, a record written under the old key fails to decrypt
+under the new one, so rotation means clearing the old data and reconnecting every account.
 
-1. Write down your connections: Web Console, **Connections**, and the nickname of each. Also note the Gmail and Slack
-   OAuth app client secrets, since those are stored encrypted too and must be entered again.
-2. Generate the new key with `openssl rand -base64 32`. Use that output exactly. Setting the secret by hand skips the
-   deploy script's check, and any other shape falls back to slow PBKDF2. Save it in your password manager.
-3. Set it:
+Order matters. One old-key row makes the connection list fail, and so does an old-key OAuth client secret. The setup
+page loads both lists, so it shows no cards until they are clear.
+
+1. Write down your connections (Web Console, **Connections**): the nickname of each, and which runtime tokens and
+   Claude grants are limited to which connections. Keep the Gmail and Slack OAuth app client secrets to hand.
+2. Generate the new key with `openssl rand -base64 32` and save it in your password manager. Use that output exactly.
+3. Put the new key in place:
 
    ```bash
    (cd vendor/open-connector && npx wrangler secret put OOMOL_CONNECT_ENCRYPTION_KEY --config wrangler.local.jsonc)
    ```
 
-4. Until you reconnect, actions on each account fail. Open `<origin>/setup/` and connect each account again under
-   **the same nickname**. Connecting under an existing nickname replaces the stored record and keeps the connection's
-   id, so token limits, read-only settings and Claude's account names still point at it.
-5. Re-enter the OAuth app client secrets, then run `npm run verify` and `list_connections` from Claude.
-6. If the old key may have leaked, copies of the database made under it are still readable by whoever holds both. Revoke
-   each account's token at its provider so the old copies are worthless.
+4. Clear every D1 table that holds old-key ciphertext, using your D1 database's name:
+
+   ```bash
+   cd vendor/open-connector
+   for t in connections oauth_client_configs oauth_states connection_requests idempotency_records trigger_subscriptions; do
+     npx wrangler d1 execute <d1-database-name> --remote --config wrangler.local.jsonc --command "DELETE FROM $t"
+   done
+   ```
+
+   This disconnects every account. `trigger_subscriptions` is included because its rows are encrypted too. Table names
+   come from the migrations under `vendor/open-connector/migrations`.
+5. Re-enter the OAuth client configs (the Gmail and Slack client secrets) **before** you reconnect anything.
+6. Open `<origin>/setup/` and reconnect each account.
+7. Redo what pointed at the old connections: runtime tokens limited by connection, and Claude grants limited to named
+   accounts. Delete and re-create them.
+8. Run `npm run verify`, then `list_connections` from Claude.
+
+If the old key may have leaked, copies of the database made under it stay readable by whoever holds both. Revoke each
+account's token at its provider so those copies are worthless. If you lost the old key, the stored credentials are
+gone and you do the same steps.
 
 ### Revoke a Claude grant
 
