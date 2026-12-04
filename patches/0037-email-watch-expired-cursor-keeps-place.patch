@@ -1,0 +1,190 @@
+SplitMind patch 0037 for OpenConnector v1.9.2. Apply after 0036.
+Upstream issue: not filed yet. An expired email-watch cursor reached without budget for its profile call keeps its place in the queue (#202).
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 20:00:25 -0300
+Subject: [PATCH 1/2] test: expired cursor without budget keeps its place
+ (#202)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/watcher.test.ts | 108 +++++++++++++++++++++++++
+ 1 file changed, 108 insertions(+)
+
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index 5bca7d47..33ebad62 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -1133,6 +1133,114 @@ describe("budget: a pause that made no progress keeps its place (#195)", () => {
+   });
+ });
+ 
++// #202: the same class as #195 on the expired-cursor path. A connection whose list_history answers 404 and which is
++// reached with 4 units spends them on that list, so its get_profile has no budget. That branch used to call touch(),
++// which sets last_run_at = now: the connection went to the tail and, behind nine idle connections, was reached with 4
++// units again every minute, so the cursor never reset. It now only sets catch_up = 1 and keeps its place.
++describe("an expired cursor with no budget for its profile keeps its place (#202)", () => {
++  const SUBREQUESTS = 40;
++  const MIN = 60_000;
++  type Call = { connectionName: string | undefined; actionId: string };
++
++  const charged = (calls: readonly Call[]) => 2 * calls.length + 2 * new Set(calls.map((call) => call.connectionName)).size;
++  const callsFor = (calls: readonly Call[], name: string) => calls.filter((call) => call.connectionName === name);
++
++  async function invoke(r: Rig): Promise<Call[]> {
++    const before = r.runner.calls.length;
++    r.clock.now += MIN;
++    await r.run();
++    return r.runner.calls.slice(before);
++  }
++
++  /** n01..n10, each with a cursor at history 1000 and a distinct last_run_at, oldest first; n10's history has expired. */
++  async function nineIdleThenExpired(): Promise<{ r: Rig; names: string[] }> {
++    const names = Array.from({ length: 10 }, (_, index) => `n${String(index + 1).padStart(2, "0")}`);
++    const r = rig(names);
++    for (const [index, name] of names.entries()) {
++      const at = iso(T0 - (10 - index) * MIN);
++      await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++    }
++    // One new message moves the mailbox to 1001; expiring history makes a start id of 1000 answer 404.
++    r.mailboxes.n10!.deliver(failed("Deployment failed for before-gap"));
++    r.mailboxes.n10!.expireHistory();
++    return { r, names };
++  }
++
++  it("A1: the tenth is reached with 4 units and cannot reset; in the second invocation it is served first, resets to the profile historyId and leaves one watch_gap item", async () => {
++    const { r, names } = await nineIdleThenExpired();
++
++    const first = await invoke(r);
++    // Independent of the watcher's own counter: nine idle connections cost 4 each (reserve 2 + list 2).
++    const before = first.filter((call) => names.indexOf(String(call.connectionName)) < 9);
++    expect(SUBREQUESTS - charged(before)).toBe(4);
++    expect(callsFor(first, "n10").map((call) => call.actionId)).toEqual(["gmail.list_history"]);
++    expect(await itemsOf(r, "connection_name = 'n10'")).toHaveLength(0);
++    expect(await cursorOf(r, "n10")).toMatchObject({ history_id: "1000" });
++
++    const second = await invoke(r);
++
++    expect(second[0]).toMatchObject({ connectionName: "n10", actionId: "gmail.list_history" });
++    expect(callsFor(second, "n10").map((call) => call.actionId)).toEqual(["gmail.list_history", "gmail.get_profile"]);
++    expect(await cursorOf(r, "n10")).toMatchObject({
++      history_id: "1001",
++      page_token: null,
++      catch_up: 0,
++      last_run_at: iso(r.clock.now),
++    });
++    const gaps = await itemsOf(r, "connection_name = 'n10'");
++    expect(gaps).toHaveLength(1);
++    expect(gaps[0]).toMatchObject({ category: "watch_gap", status: "pending", occurrences: 1 });
++  });
++
++  it("A2: the pause changes only catch_up: last_run_at, last_success_at, failing_notice_at, history_id and page_token stay as they were", async () => {
++    const { r } = await nineIdleThenExpired();
++    const notice = iso(T0 - 5 * MIN);
++    // connection_id is set to what the name resolves to, so adopting an id is not part of the comparison.
++    await r.db
++      .prepare("update email_watch_cursors set failing_notice_at = ?, connection_id = ? where connection_name = 'n10'")
++      .bind(notice, r.runner.fingerprintOf("n10"))
++      .run();
++    const before = (await cursorOf(r, "n10"))!;
++    expect(before).toMatchObject({ catch_up: 0, failing_notice_at: notice });
++
++    const calls = await invoke(r);
++
++    expect(callsFor(calls, "n10").map((call) => call.actionId)).toEqual(["gmail.list_history"]);
++    const after = (await cursorOf(r, "n10"))!;
++    expect(after.last_run_at).toBe(before.last_run_at);
++    expect(after.last_success_at).toBe(before.last_success_at);
++    expect(after.failing_notice_at).toBe(notice);
++    expect(after.history_id).toBe("1000");
++    expect(after.catch_up).toBe(1);
++    expect(after).toEqual({ ...before, catch_up: 1 });
++    expect(await itemsOf(r, "connection_name = 'n10'")).toHaveLength(0);
++    expect(await r.watcher.needsCatchUp()).toBe(true);
++  });
++
++  it("A2: a 404 in the middle of pagination without budget for the profile also keeps the page token and changes only catch_up", async () => {
++    const { r } = await nineIdleThenExpired();
++    await r.db
++      .prepare("update email_watch_cursors set page_token = 'p20', catch_up = 1, connection_id = ? where connection_name = 'n10'")
++      .bind(r.runner.fingerprintOf("n10"))
++      .run();
++    const before = (await cursorOf(r, "n10"))!;
++    expect(before).toMatchObject({ page_token: "p20", catch_up: 1 });
++
++    await invoke(r);
++
++    expect(await cursorOf(r, "n10")).toEqual(before);
++    expect(await itemsOf(r, "connection_name = 'n10'")).toHaveLength(0);
++  });
++
++  it("the connections that did run are still stamped as before (last_run_at = now); only the one without budget keeps its place", async () => {
++    const { r } = await nineIdleThenExpired();
++    await invoke(r);
++    for (const name of ["n01", "n09"]) {
++      expect(await cursorOf(r, name), name).toMatchObject({ last_run_at: iso(r.clock.now), last_success_at: iso(r.clock.now), catch_up: 0 });
++    }
++  });
++});
++
+ describe("dedup", () => {
+   async function twoAccounts() {
+     const r = rig(["work", "ops"]);
+-- 
+2.34.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 20:07:58 -0300
+Subject: [PATCH 2/2] fix(email-watch): an expired cursor without budget keeps
+ its place (#202)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/watcher.ts | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/src/server/email-watch/watcher.ts b/src/server/email-watch/watcher.ts
+index 7cc92d67..890472fb 100644
+--- a/src/server/email-watch/watcher.ts
++++ b/src/server/email-watch/watcher.ts
+@@ -486,7 +486,8 @@ export class EmailWatcher {
+     if (!historyId) {
+       if (profile.kind === "no_budget") {
+         this.logSkip(name, "no_budget");
+-        await this.touch(name, true);
++        // The cursor keeps its place (last_run_at untouched); it is only flagged for catch-up.
++        await this.markCatchUp(cursor);
+       } else {
+         await this.abort(name, cursor, profile.kind === "failed" ? profile.code : "no_history_id");
+       }
+@@ -671,7 +672,7 @@ export class EmailWatcher {
+    */
+   private async abort(name: string, cursor: Cursor, code: string): Promise<void> {
+     this.logSkip(name, code);
+-    await this.touch(name, false);
++    await this.touch(name);
+     const since = cursor.lastSuccessAt ?? cursor.createdAt ?? cursor.lastRunAt;
+     if (cursor.failingNoticeAt !== null || this.now() - Date.parse(since) < FAILING_AFTER_MS) return;
+     // Claim the streak first, so two overlapping invocations leave one item.
+@@ -691,10 +692,10 @@ export class EmailWatcher {
+   }
+ 
+   /** Record that the connection was tried, so one that keeps failing does not stay first in line. */
+-  private async touch(name: string, catchUp: boolean): Promise<void> {
++  private async touch(name: string): Promise<void> {
+     await this.database
+-      .prepare("update email_watch_cursors set last_run_at = ?, catch_up = ? where connection_name = ?")
+-      .bind(this.nowIso(), catchUp ? 1 : 0, name)
++      .prepare("update email_watch_cursors set last_run_at = ?, catch_up = 0 where connection_name = ?")
++      .bind(this.nowIso(), name)
+       .run();
+   }
+ 
+-- 
+2.34.1
+
