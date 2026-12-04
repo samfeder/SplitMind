@@ -743,6 +743,70 @@ describe("sameAccountAs (#60)", () => {
   });
 });
 
+// --- #177: a Notion connection's identity is its workspace ---------------------------------------------------------
+//
+// identity = profile.workspaceId || profile.accountId. Two connections are the same account iff both have a non-empty
+// identity and they are ===. A connection with only an accountId never matches one with a workspaceId.
+
+const wrow = (service: string, connectionName: string, accountId: string, workspaceId?: string): Row => ({
+  service,
+  connectionName,
+  configured: true,
+  profile: { accountId, ...(workspaceId === undefined ? {} : { workspaceId }) } as Row["profile"],
+});
+
+describe("sameAccountAs follows the identity rule (#177)", () => {
+  it("does not match one user on two workspaces (same accountId, different workspaceId)", () => {
+    const rows = [wrow("notion", "work", "user-1", "ws-A"), wrow("notion", "home", "user-1", "ws-B")];
+    expect(sameAccountAs(rows, "notion", "home")).toBeUndefined();
+    expect(sameAccountAs(rows, "notion", "work")).toBeUndefined();
+  });
+
+  it("matches two users on one workspace (same workspaceId, different accountId)", () => {
+    const rows = [wrow("notion", "work", "user-1", "ws-A"), wrow("notion", "home", "user-2", "ws-A")];
+    expect(sameAccountAs(rows, "notion", "home")).toBe("work");
+    expect(sameAccountAs(rows, "notion", "work")).toBe("home");
+  });
+
+  it("falls back to accountId when neither connection has a workspaceId", () => {
+    expect(sameAccountAs([wrow("notion", "a", "user-1"), wrow("notion", "b", "user-1")], "notion", "b")).toBe("a");
+    expect(sameAccountAs([wrow("notion", "a", "user-1"), wrow("notion", "b", "user-2")], "notion", "b")).toBeUndefined();
+  });
+
+  it("never matches a connection that has a workspaceId with one that has only an accountId", () => {
+    const rows = [wrow("notion", "new", "user-1", "ws-A"), wrow("notion", "legacy", "user-1")];
+    expect(sameAccountAs(rows, "notion", "new")).toBeUndefined();
+    expect(sameAccountAs(rows, "notion", "legacy")).toBeUndefined();
+  });
+
+  it("does not equate a workspaceId with another connection's accountId of the same string", () => {
+    const rows = [wrow("notion", "a", "user-1", "shared"), wrow("notion", "b", "shared")];
+    expect(sameAccountAs(rows, "notion", "b")).toBeUndefined();
+  });
+
+  it("treats an empty workspaceId as absent, so the accountId is the identity", () => {
+    const rows = [wrow("notion", "a", "user-1", ""), wrow("notion", "b", "user-1", "")];
+    expect(sameAccountAs(rows, "notion", "b")).toBe("a");
+    const mixed = [wrow("notion", "a", "user-1", ""), wrow("notion", "b", "user-1")];
+    expect(sameAccountAs(mixed, "notion", "b")).toBe("a");
+  });
+
+  it("compares workspaceId exactly, with no trimming or case folding", () => {
+    expect(sameAccountAs([wrow("notion", "a", "u1", "WS"), wrow("notion", "b", "u2", "ws")], "notion", "b")).toBeUndefined();
+    expect(sameAccountAs([wrow("notion", "a", "u1", "WS"), wrow("notion", "b", "u2", " WS ")], "notion", "b")).toBeUndefined();
+  });
+
+  it("has no identity (and so no match) when both workspaceId and accountId are empty", () => {
+    const rows = [wrow("notion", "a", "", ""), wrow("notion", "b", "", "")];
+    expect(sameAccountAs(rows, "notion", "b")).toBeUndefined();
+  });
+
+  it("applies the same rule to any service that stores a workspaceId", () => {
+    const rows = [wrow("slack", "a", "U1", "T1"), wrow("slack", "b", "U2", "T1")];
+    expect(sameAccountAs(rows, "slack", "b")).toBe("a");
+  });
+});
+
 describe("nicknameMismatch (#60)", () => {
   it("returns the other connection when the nickname equals its email local part", () => {
     // "bob" was typed, but another connection ("work") already holds bob@example.com: the picker may have been wrong.

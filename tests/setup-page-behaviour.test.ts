@@ -394,6 +394,68 @@ describe("describeConnected (S7, S8)", () => {
     });
   });
 
+  describe("a Notion duplicate by workspace (#177)", () => {
+    const wconn = (nickname: string, accountId: string, workspaceId?: string): Connection =>
+      ({
+        service: "notion",
+        connectionName: nickname,
+        configured: true,
+        virtual: false,
+        profile: { accountId, displayName: "Sam", ...(workspaceId === undefined ? {} : { workspaceId }) },
+      }) as unknown as Connection;
+
+    it("uses the workspace wording when both connections have a workspaceId, even for different users", () => {
+      const connections = [wconn("work", "user-1", "ws-A"), wconn("home", "user-2", "ws-A")];
+      expect(describeConnected({ service: "notion", nickname: "home", connections })).toEqual({
+        kind: "warn",
+        text: "home reaches the same Notion workspace as work, so it adds nothing. Undo removes home; Keep leaves both.",
+        undo: { revoke: false },
+      });
+    });
+
+    it("does not warn for one user on two workspaces", () => {
+      const connections = [wconn("work", "user-1", "ws-A"), wconn("home", "user-1", "ws-B")];
+      expect(describeConnected({ service: "notion", nickname: "home", connections })).toEqual({
+        kind: "ok",
+        text: "Connected home (Sam).",
+        undo: undefined,
+      });
+    });
+
+    it("keeps the old same-user wording when neither connection has a workspaceId", () => {
+      const connections = [wconn("work", "user-1"), wconn("home", "user-1")];
+      expect(describeConnected({ service: "notion", nickname: "home", connections })).toEqual({
+        kind: "warn",
+        text: "home signed in as the same Notion user as work. If you meant to connect a different workspace, that's fine: press Keep. If not, Undo removes home.",
+        undo: { revoke: false },
+      });
+    });
+
+    it("keeps the old wording when only one of the two has a workspaceId (they would not match, so no warning)", () => {
+      const connections = [wconn("work", "user-1", "ws-A"), wconn("home", "user-1")];
+      const result = describeConnected({ service: "notion", nickname: "home", connections });
+      expect(result.kind).not.toBe("warn");
+      expect(result.text).not.toContain("same Notion workspace");
+    });
+
+    it("uses the old wording when the workspaceIds are empty strings (identity falls back to accountId)", () => {
+      const connections = [wconn("work", "user-1", ""), wconn("home", "user-1", "")];
+      expect(describeConnected({ service: "notion", nickname: "home", connections }).text).toBe(
+        "home signed in as the same Notion user as work. If you meant to connect a different workspace, that's fine: press Keep. If not, Undo removes home.",
+      );
+    });
+
+    it("leaves other providers' duplicate wording unchanged even when a workspaceId is stored", () => {
+      const connections = [
+        { ...conn("slack", "work", "U1", "Acme"), profile: { accountId: "U1", displayName: "Acme", workspaceId: "T1" } },
+        { ...conn("slack", "second", "U2", "Acme"), profile: { accountId: "U2", displayName: "Acme", workspaceId: "T1" } },
+      ] as unknown as Connection[];
+      const result = describeConnected({ service: "slack", nickname: "second", connections });
+      expect(result.kind).toBe("warn");
+      expect(result.text).not.toContain("Notion");
+    });
+  });
+
   it("a lookalike nickname warns with the new wording, and Undo revokes (revoke: true)", () => {
     const connections = [conn("gmail", "work", "bob@example.com", "bob@example.com"), conn("gmail", "bob", "x@example.com", "x@example.com")];
     expect(describeConnected({ service: "gmail", nickname: "bob", connections })).toEqual({
