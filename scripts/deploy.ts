@@ -9,8 +9,10 @@
 //   --dry-run      Build and bundle with placeholder resource ids; needs no Cloudflare login and changes nothing.
 //   --allow-dirty  Deploy even though the SplitMind tree has uncommitted changes (version.json then says dirty).
 //
-// Steps: check wrangler login -> create or find D1 + two KV namespaces -> render wrangler.local.jsonc -> apply D1
-// migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets -> GET /health.
+// Steps: bootstrap the checkout if vendor/open-connector has no node_modules (scripts/bootstrap.sh) -> check wrangler
+// login, opening a browser to log in when run in a terminal and not yet logged in -> create or find D1 + two KV namespaces -> render wrangler.local.jsonc -> apply D1
+// migrations -> apply any new patches -> build with the trimmed catalog -> deploy -> set missing secrets -> GET /health -> run the
+// `npm run verify` checks when this run holds the admin token (generated now, or SPLITMIND_ADMIN_TOKEN).
 // Missing secrets come first from SPLITMIND_ADMIN_TOKEN / SPLITMIND_ENCRYPTION_KEY. Any still missing are generated
 // when stdin and stdout are both terminals: the encryption key is never shown, the admin token is shown once.
 // Account-specific state (resource ids, origin) is saved to splitmind.local.json, which git ignores. Secret values
@@ -21,6 +23,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, write
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
+// Only node builtins at the top level: `npm run deploy` runs on a fresh clone with no root node_modules.
 const root = resolve(import.meta.dirname, "..");
 const engine = join(root, "vendor/open-connector");
 const statePath = join(root, "splitmind.local.json");
@@ -143,6 +146,51 @@ function wranglerCommand(): string[] {
   // Tests point this at a stand-in; normal runs use the engine's pinned wrangler.
   const override = process.env.SPLITMIND_WRANGLER;
   return override ? [override] : [join(engine, "node_modules/.bin/wrangler")];
+}
+
+/**
+ * The command that prepares a fresh checkout. Tests point SPLITMIND_BOOTSTRAP at a stand-in, honoured only with the
+ * fake wrangler (SPLITMIND_WRANGLER), like SPLITMIND_TEST_INTERACTIVE.
+ */
+export function bootstrapCommand(env: NodeJS.ProcessEnv = process.env): string[] {
+  const override = env.SPLITMIND_BOOTSTRAP;
+  if (override && env.SPLITMIND_WRANGLER) return [override];
+  return ["bash", join(root, "scripts/bootstrap.sh")];
+}
+
+/** Runs scripts/bootstrap.sh (submodule, install, patches) when the engine has no node_modules yet. */
+function bootstrapIfNeeded(): void {
+  if (existsSync(join(engine, "node_modules"))) return;
+  console.log("==> First run: preparing the checkout (scripts/bootstrap.sh)");
+  const [command, ...args] = bootstrapCommand();
+  const result = spawnSync(command!, args, { cwd: root, stdio: "inherit", env: process.env });
+  if (result.error || result.status !== 0) {
+    const exit = result.error ? `could not start: ${result.error.message}` : `exit ${result.status}`;
+    throw new Error(`scripts/bootstrap.sh failed (${exit}); fix the error above and re-run npm run deploy`);
+  }
+}
+
+/** Checks the login, and in a terminal opens a browser to log in when there is none. */
+function ensureLoggedIn(): void {
+  const whoami = () => {
+    try {
+      wrangler(["whoami", "--json"]);
+      return true;
+    } catch (error) {
+      // wrangler never started: that is not a login problem.
+      if ((error as Error).message.startsWith("could not start wrangler")) throw error;
+      return false;
+    }
+  };
+  if (whoami()) return;
+  if (!isInteractive()) {
+    throw new Error(
+      "not logged in to Cloudflare. Run (cd vendor/open-connector && npx wrangler login) in a terminal, or set CLOUDFLARE_API_TOKEN, then re-run.",
+    );
+  }
+  console.log("    Not logged in to Cloudflare: opening a browser to log in (wrangler login)");
+  wrangler(["login"], { interactive: true });
+  if (!whoami()) throw new Error("still not logged in to Cloudflare after wrangler login");
 }
 
 function wrangler(
@@ -315,6 +363,7 @@ export function staleDependenciesMessage(names: string[]): string {
 
 // Runs before any wrangler call or file write, so a broken engine stops the deploy before it touches the account.
 function preparePatchedEngine(): void {
+  bootstrapIfNeeded();
   if (!existsSync(join(engine, "node_modules"))) {
     throw new Error("vendor/open-connector has no node_modules; run scripts/bootstrap.sh first");
   }
@@ -498,7 +547,8 @@ function deploy(extraArgs: string[] = []): DeployRecord | undefined {
   return record;
 }
 
-function ensureSecrets(): void {
+/** Returns the admin token when this run generated it. */
+function ensureSecrets(): string | undefined {
   const present = new Set(
     parseJsonOutput<{ name: string }[]>(
       wrangler(["secret", "list", "--config", "wrangler.local.jsonc", "--format", "json"], { cwd: engine }),
@@ -507,7 +557,7 @@ function ensureSecrets(): void {
   let missing = requiredSecrets.filter((name) => !present.has(name));
   if (missing.length === 0) {
     console.log("    secrets: all set");
-    return;
+    return undefined;
   }
   // Check every value first, so a bad one doesn't leave the Worker with only some of its secrets.
   const fromEnv = missing.flatMap((name) => {
@@ -523,7 +573,7 @@ function ensureSecrets(): void {
     console.log(`    ${name}: set from ${source}`);
   }
   missing = missing.filter((name) => !fromEnv.some((secret) => secret.name === name));
-  if (missing.length === 0) return;
+  if (missing.length === 0) return undefined;
   const commands = missing.map((name) => `  (cd vendor/open-connector && npx wrangler secret put ${name} --config wrangler.local.jsonc)`);
   if (!isInteractive()) {
     console.error(
@@ -534,6 +584,7 @@ function ensureSecrets(): void {
     console.error(commands.join("\n"));
     throw new Error("missing secrets");
   }
+  let generatedAdminToken: string | undefined;
   // Encryption key first: if the admin token's put fails, the key is already stored and a re-run only makes a new token.
   for (const name of requiredSecrets.slice().reverse().filter((secret) => missing.includes(secret))) {
     const value = randomBytes(32).toString("base64");
@@ -549,8 +600,10 @@ function ensureSecrets(): void {
       console.log("\n    Admin token (shown once; save it in your password manager now):\n");
       console.log(`        ${value}\n`);
       console.log("    You need it to sign in to the Web Console and /setup/, and to approve Claude's consent page.");
+      generatedAdminToken = value;
     }
   }
+  return generatedAdminToken;
 }
 
 /**
@@ -684,7 +737,7 @@ async function main(): Promise<number> {
   preparePatchedEngine();
 
   console.log("==> Checking Cloudflare login");
-  wrangler(["whoami"]);
+  ensureLoggedIn();
 
   console.log("==> Cloudflare resources");
   const state: DeployState = {
@@ -719,11 +772,30 @@ async function main(): Promise<number> {
   }
 
   console.log("==> Secrets");
-  ensureSecrets();
+  const generatedAdminToken = ensureSecrets();
 
   console.log("==> Health check");
   if (!(await checkHealth(state.origin))) {
     console.error("deploy: /health did not return {\"ok\":true}. See docs/setup/cloudflare.md, Troubleshooting.");
+    return 1;
+  }
+
+  const adminToken = generatedAdminToken ?? process.env.SPLITMIND_ADMIN_TOKEN?.trim();
+  if (!adminToken) {
+    console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+    return 0;
+  }
+  console.log("==> Verify");
+  // Imported here, not at the top: verify-deployment.ts imports this file.
+  const { verify } = await import("./verify-deployment.ts");
+  const checks = await verify(state.origin, adminToken);
+  for (const { name, ok, detail } of checks) {
+    console.log(`${ok ? "PASS" : "FAIL"}  ${name}  (${detail})`);
+  }
+  const failed = checks.filter((item) => !item.ok).length;
+  console.log(failed === 0 ? `All ${checks.length} checks passed.` : `${failed} of ${checks.length} checks failed.`);
+  if (failed > 0) {
+    console.error(`deploy: deployed, but ${failed} verify check(s) failed; see above. Re-run npm run verify after fixing.`);
     return 1;
   }
   console.log(`==> Deployed. Open ${state.origin} and sign in with the admin token.`);
@@ -731,10 +803,15 @@ async function main(): Promise<number> {
 }
 
 if (import.meta.main) {
-  try {
-    process.exitCode = await main();
-  } catch (error) {
-    console.error(`deploy: ${(error as Error).message}`);
-    process.exitCode = 1;
-  }
+  // Not a top-level await: the verify step imports verify-deployment.ts, which imports this file, and a module that is
+  // still awaiting at the top level would never finish evaluating for that import to complete.
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      console.error(`deploy: ${(error as Error).message}`);
+      process.exitCode = 1;
+    },
+  );
 }

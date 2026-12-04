@@ -24,36 +24,32 @@ Design and cost reasoning: [ADR-0001](../adr/0001-deployment-shape.md).
 ## 1. Get the code
 
 ```bash
-git clone --recurse-submodules https://github.com/samfeder/SplitMind.git
+git clone https://github.com/samfeder/SplitMind.git
 cd SplitMind
-scripts/bootstrap.sh
 ```
 
-`bootstrap.sh` checks out the pinned OpenConnector release, applies `patches/`, and installs dependencies.
-
-## 2. Log in to Cloudflare
-
-```bash
-(cd vendor/open-connector && npx wrangler login)
-```
-
-This opens a browser to authorize wrangler. Check it worked with `(cd vendor/open-connector && npx wrangler whoami)`.
-
-## 3. Deploy
+## 2. Deploy
 
 ```bash
 npm run deploy
 ```
+
+On the first run the script bootstraps the checkout: it runs `scripts/bootstrap.sh`, which checks out the pinned
+OpenConnector release, applies `patches/`, and installs dependencies. It then opens a browser to log in to
+Cloudflare (`wrangler login`) if wrangler is not logged in yet. Later runs skip both. To do either by hand, run
+`scripts/bootstrap.sh` or `(cd vendor/open-connector && npx wrangler login)` yourself; check the login with
+`(cd vendor/open-connector && npx wrangler whoami)`. Without a terminal (CI), set `CLOUDFLARE_API_TOKEN` instead of
+logging in.
 
 To use another Worker name (for example a throwaway test), pass `-- --name <worker-name>`. To serve on a custom
 domain you have already routed to the Worker, pass `-- --origin https://<your-domain>`.
 
 The script prints each step:
 
-1. **Patches.** It checks that the engine has `node_modules` and applies this repo's patches, before any call to
+1. **Patches.** It bootstraps the checkout if the engine has no `node_modules` (see above), then applies this repo's patches, before any call to
    your Cloudflare account. If a patch does not apply, it stops here and nothing in your Cloudflare account has
    been changed.
-2. **Login check.** `wrangler whoami` confirms wrangler is logged in to your account; it changes nothing.
+2. **Login check.** `wrangler whoami` confirms wrangler is logged in to your account; if it is not and you are in a terminal, the script runs `wrangler login` first. It changes nothing in your account.
 3. **Cloudflare resources.** It finds or creates the D1 database and both KV namespaces, and saves their ids to
    `splitmind.local.json` (git-ignored; it holds account-specific ids, not secrets).
 4. **Config.** It renders [`wrangler.template.jsonc`](../../wrangler.template.jsonc) into
@@ -78,6 +74,9 @@ The script prints each step:
    Neither value is written to a file or passed on a command line. Never paste the token into a chat, an issue or a
    commit.
 9. **Health check.** `GET <origin>/health` must return `{"ok":true}`.
+10. **Verify.** If this run holds the admin token (it just generated it, or `SPLITMIND_ADMIN_TOKEN` is set), the
+    script runs the same checks as `npm run verify` below and fails if any does. Otherwise it tells you to run
+    `npm run verify` yourself.
 
 Then open the printed URL in a browser and sign in with the admin token.
 
