@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
+import { dirtyTreeMessage, staleDependencies, staleDependenciesMessage } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
 // Runs the real scripts/deploy.ts in a throwaway checkout. Cloudflare is replaced by a stand-in `wrangler` that
@@ -675,7 +675,7 @@ describe("scripts/deploy.ts", { timeout: 30_000 }, () => {
       expect(readAccount().calls).toEqual([]);
     });
 
-    it("--dry-run applies each patch once, then builds, and calls only wrangler deploy --dry-run", () => {
+    it("--dry-run applies each patch once, then builds, and stays offline: the only wrangler call is deploy --dry-run (#161)", () => {
       writeFileSync(join(engine, "greeting.txt"), "hello\n");
       writeFileSync(join(patchesDir(), "0001-greeting.patch"), edit("greeting.txt", "hello", "hello, patched"));
 
@@ -690,16 +690,8 @@ describe("scripts/deploy.ts", { timeout: 30_000 }, () => {
       const calls = readAccount().calls;
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatch(/^deploy .*--dry-run/);
-    });
-
-    it("--dry-run stays offline: the only wrangler call is deploy --dry-run, with no whoami, d1, kv or secret call (#161)", () => {
-      const result = deploy("--dry-run");
-
-      expect(result.status).toBe(0);
-      const calls = readAccount().calls;
       const offending = calls.filter((call) => !/^deploy( |$)/.test(call) || !call.split(" ").includes("--dry-run"));
       expect(offending).toEqual([]);
-      expect(calls).toHaveLength(1);
       for (const online of ["whoami", "d1 ", "kv ", "secret "]) {
         expect(calls.some((call) => call.startsWith(online))).toBe(false);
       }
@@ -1323,13 +1315,17 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
       expect(readAccount().calls[0]).toBe("whoami");
     });
 
-    it("a folder that is not a git repo is treated as dirty: refused, and the account is never touched", () => {
+    it("a folder that is not a git repo is treated as dirty: refused (R3 wording), and the account is never touched", () => {
       rmSync(join(checkout, ".git"), { recursive: true, force: true });
 
       const result = deployAsIs({});
 
       expect(result.status).not.toBe(0);
-      expect(result.stderr).toContain(hint);
+      expect(result.stderr).toContain(
+        "deploy: not a git repository, or it has no commits yet; pass --allow-dirty to deploy anyway",
+      );
+      // Nothing to commit or stash in a folder that is not a repository.
+      expect(result.stderr).not.toContain("commit or stash");
       expect(readAccount().calls).toEqual([]);
     });
 
@@ -1347,6 +1343,273 @@ describe("version.json and the clean-tree check (#83)", { timeout: 30_000 }, () 
 
       expect(result.status).toBe(0);
       expect(result.stdout).toContain("--allow-dirty");
+    });
+  });
+
+  // Slice D of the 1126 follow-ups (#167.1 to #167.4).
+  describe("dirty-tree check follow-ups (#167)", () => {
+    // The paths named in "uncommitted changes in the SplitMind tree (a, b and 3 more); commit or stash ...".
+    const namedPaths = (stderr: string) => {
+      const match = stderr.match(/uncommitted changes in the SplitMind tree \((.*?)\); commit or stash/);
+      return match ? match[1]!.split(", ") : undefined;
+    };
+
+    describe("D1: a working-tree-only rename (porcelain Y = R)", () => {
+      it("is dirty, and the message names the paths cleanly (no mangled fragments)", () => {
+        writeFileSync(join(checkout, "renamed-from.txt"), "some content\nthat is long enough\nfor rename detection\n");
+        settle();
+        renameSync(join(checkout, "renamed-from.txt"), join(checkout, "renamed-to.txt"));
+        git(checkout, "add", "-N", "renamed-to.txt");
+        // Oracle: git itself reports a rename in the work tree column.
+        expect(git(checkout, "status", "--porcelain")).toBe(" R renamed-from.txt -> renamed-to.txt");
+
+        const result = deployAsIs({});
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(hint);
+        expect(readAccount().calls).toEqual([]);
+        const named = namedPaths(result.stderr);
+        expect(named, result.stderr).toBeDefined();
+        // Each item is a real path, or a clean "old -> new"; never the old path with its first three characters cut off.
+        for (const item of named!) {
+          expect(["renamed-to.txt", "renamed-from.txt", "renamed-from.txt -> renamed-to.txt"]).toContain(item);
+        }
+        expect(named!.some((item) => item.includes("renamed-to.txt"))).toBe(true);
+      });
+
+      it("version.json records dirty: true for it on a dry run", () => {
+        writeFileSync(join(checkout, "renamed-from.txt"), "some content\nthat is long enough\nfor rename detection\n");
+        settle();
+        renameSync(join(checkout, "renamed-from.txt"), join(checkout, "renamed-to.txt"));
+        git(checkout, "add", "-N", "renamed-to.txt");
+
+        const result = deployAsIs({}, "--dry-run");
+
+        expect(result.status).toBe(0);
+        expect(readVersion().splitmind.dirty).toBe(true);
+      });
+
+      it("a staged rename (X = R) still names the new path once, cleanly", () => {
+        writeFileSync(join(checkout, "renamed-from.txt"), "some content\nthat is long enough\nfor rename detection\n");
+        settle();
+        git(checkout, "mv", "renamed-from.txt", "renamed-to.txt");
+
+        const result = deployAsIs({});
+
+        expect(result.status).not.toBe(0);
+        const named = namedPaths(result.stderr);
+        expect(named, result.stderr).toBeDefined();
+        for (const item of named!) {
+          expect(["renamed-to.txt", "renamed-from.txt", "renamed-from.txt -> renamed-to.txt"]).toContain(item);
+        }
+      });
+    });
+
+    describe("D2: the .spec-*.md exclusion covers untracked entries only", () => {
+      it("a tracked, modified .spec-x.md makes the tree dirty, and the message names it", () => {
+        writeFileSync(join(checkout, ".spec-x.md"), "spec\n");
+        settle();
+        expect(git(checkout, "ls-files", ".spec-x.md")).toBe(".spec-x.md");
+        writeFileSync(join(checkout, ".spec-x.md"), "spec, edited\n");
+
+        const result = deployAsIs({});
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(".spec-x.md");
+        expect(result.stderr).toContain(hint);
+        expect(readAccount().calls).toEqual([]);
+      });
+
+      it("a tracked .spec-x.md that was deleted makes the tree dirty", () => {
+        writeFileSync(join(checkout, ".spec-x.md"), "spec\n");
+        settle();
+        rmSync(join(checkout, ".spec-x.md"));
+
+        const result = deployAsIs({});
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(".spec-x.md");
+        expect(readAccount().calls).toEqual([]);
+      });
+
+      it("a newly staged .spec-y.md (tracked in the index) makes the tree dirty", () => {
+        settle();
+        writeFileSync(join(checkout, ".spec-y.md"), "spec\n");
+        git(checkout, "add", ".spec-y.md");
+
+        const result = deployAsIs({});
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(".spec-y.md");
+        expect(readAccount().calls).toEqual([]);
+      });
+
+      it("records dirty: true in version.json for a tracked, modified .spec-x.md", () => {
+        writeFileSync(join(checkout, ".spec-x.md"), "spec\n");
+        settle();
+        writeFileSync(join(checkout, ".spec-x.md"), "spec, edited\n");
+
+        const result = deployAsIs({}, "--dry-run");
+
+        expect(result.status).toBe(0);
+        expect(readVersion().splitmind.dirty).toBe(true);
+      });
+
+      it("still ignores an untracked .spec-*.md, at the top level and in a subfolder, even beside a tracked clean one", () => {
+        writeFileSync(join(checkout, ".spec-x.md"), "spec\n");
+        settle();
+        writeFileSync(join(checkout, ".spec-new.md"), "untracked\n");
+        mkdirSync(join(checkout, "notes"));
+        writeFileSync(join(checkout, "notes/.spec-deep.md"), "untracked\n");
+
+        const result = deployAsIs({});
+
+        expect(result.stderr).not.toContain(hint);
+        expect(readAccount().calls[0]).toBe("whoami");
+      });
+    });
+
+    describe("R3: dirtyTreeMessage", () => {
+      it("an unreadable repo (not a repository, or no commits yet) gets exactly the pass-the-flag hint", () => {
+        expect(dirtyTreeMessage({ kind: "unreadable" })).toBe(
+          "not a git repository, or it has no commits yet; pass --allow-dirty to deploy anyway",
+        );
+      });
+
+      it("an unreadable repo is not told to commit or stash", () => {
+        expect(dirtyTreeMessage({ kind: "unreadable" })).not.toMatch(/commit or stash/);
+      });
+
+      it("the dirty-paths message is unchanged", () => {
+        expect(dirtyTreeMessage({ kind: "readable", head: "abc", dirtyPaths: ["a.txt", "b/c.txt"] })).toBe(
+          "uncommitted changes in the SplitMind tree (a.txt, b/c.txt); commit or stash them, or pass --allow-dirty",
+        );
+        expect(
+          dirtyTreeMessage({ kind: "readable", head: "abc", dirtyPaths: ["1", "2", "3", "4", "5", "6", "7"] }),
+        ).toBe("uncommitted changes in the SplitMind tree (1, 2, 3, 4, 5 and 2 more); commit or stash them, or pass --allow-dirty");
+      });
+    });
+
+    describe("D3: no commits, or not a git repository", () => {
+      const sentence = "not a git repository, or it has no commits yet";
+
+      it("a repo with no commits is refused with that sentence, not an empty or file list", () => {
+        rmSync(join(checkout, ".git"), { recursive: true, force: true });
+        git(checkout, "init", "-q");
+
+        const result = deployAsIs({});
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(sentence);
+        expect(result.stderr).not.toContain("uncommitted changes in the SplitMind tree");
+        expect(result.stderr).not.toContain("()");
+        expect(readAccount().calls).toEqual([]);
+      });
+
+      it("a folder that is not a git repository is refused with that sentence", () => {
+        rmSync(join(checkout, ".git"), { recursive: true, force: true });
+
+        const result = deployAsIs({});
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(sentence);
+        expect(result.stderr).not.toContain("uncommitted changes in the SplitMind tree");
+        expect(result.stderr).not.toContain("()");
+        expect(readAccount().calls).toEqual([]);
+      });
+
+      it("a repo with commits and a dirty tree still gets the uncommitted-changes message", () => {
+        dirtyTree();
+
+        const result = deployAsIs({});
+
+        expect(result.stderr).toContain("uncommitted changes in the SplitMind tree (notes.txt)");
+        expect(result.stderr).not.toContain(sentence);
+      });
+
+      it("a clean repo is not told it has no commits", () => {
+        settle();
+
+        const result = deployAsIs({});
+
+        expect(result.stderr).not.toContain(sentence);
+        expect(readAccount().calls[0]).toBe("whoami");
+      });
+
+      it("a repo with no commits deploys with --allow-dirty, recording commit unknown and dirty: true", () => {
+        rmSync(join(checkout, ".git"), { recursive: true, force: true });
+        git(checkout, "init", "-q");
+
+        deployAsIs({}, "--allow-dirty");
+
+        expect(readAccount().calls[0]).toBe("whoami");
+        expect(readVersion().splitmind).toEqual({ commit: "unknown", dirty: true });
+      });
+    });
+
+    // D4. There is no injectable git runner, and none is needed: deploy.ts starts `git` by name, so a counting `git`
+    // placed first on PATH (it logs its arguments, then runs the real git) sees every call at the process boundary.
+    describe("D4: one `git status` per deploy, the result reused", () => {
+      const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+
+      // Runs the deploy with the counting shim first on PATH. Returns the result and the number of `git status` calls.
+      function withStatusCount(args: string[], prepare: (() => void) | undefined = undefined) {
+        const shimDir = join(dir, "git-shim");
+        const log = join(dir, "git-calls.log");
+        mkdirSync(shimDir, { recursive: true });
+        writeFileSync(log, "");
+        writeFileSync(join(shimDir, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${log}"\nexec "${realGit}" "$@"\n`);
+        chmodSync(join(shimDir, "git"), 0o755);
+        prepare?.();
+        const result = deployAsIs({ PATH: `${shimDir}:${process.env.PATH}` }, ...args);
+        const lines = readFileSync(log, "utf8").split("\n").filter(Boolean);
+        // `git status ...` or `git -C <dir> status ...`.
+        const statusCalls = lines.filter((line) => {
+          const words = line.split(" ");
+          return words[0] === "status" || (words[0] === "-C" && words[2] === "status");
+        });
+        return { result, statusCalls, lines };
+      }
+
+      it("the shim sees git at all (guard against a vacuous count)", () => {
+        const { lines } = withStatusCount(["--dry-run"], () => settle());
+
+        expect(lines.length).toBeGreaterThan(0);
+      });
+
+      it("a deploy that goes ahead runs git status exactly once", () => {
+        const { result, statusCalls } = withStatusCount([], () => settle());
+
+        expect(readAccount().calls[0]).toBe("whoami");
+        expect(result.stderr).not.toContain(hint);
+        expect(statusCalls).toHaveLength(1);
+        // And the reused result still lands in version.json.
+        expect(readVersion().splitmind).toEqual({ commit: git(checkout, "rev-parse", "HEAD"), dirty: false });
+      });
+
+      it("a refused (dirty) deploy runs git status exactly once, and still names the file", () => {
+        const { result, statusCalls } = withStatusCount([], dirtyTree);
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("notes.txt");
+        expect(result.stderr).toContain(hint);
+        expect(statusCalls).toHaveLength(1);
+      });
+
+      it("--allow-dirty on a dirty tree runs git status exactly once, and records dirty: true", () => {
+        const { statusCalls } = withStatusCount(["--allow-dirty"], dirtyTree);
+
+        expect(statusCalls).toHaveLength(1);
+        expect(readVersion().splitmind.dirty).toBe(true);
+      });
+
+      it("--dry-run runs git status exactly once", () => {
+        const { result, statusCalls } = withStatusCount(["--dry-run"], () => settle());
+
+        expect(result.status).toBe(0);
+        expect(statusCalls).toHaveLength(1);
+        expect(readVersion().splitmind.dirty).toBe(false);
+      });
     });
   });
 

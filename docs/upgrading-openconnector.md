@@ -29,7 +29,7 @@ you skip it, deploy stops before it touches Cloudflare and says the vendor
 dependencies are out of date; run bootstrap and deploy again.
 
 After a deploy, `/version.json` on your origin shows what is running: the SplitMind commit, the OpenConnector version
-and pinned commit, and each patch's sha256. Check it after an upgrade to confirm the pin and patches you expect.
+and pinned commit, and each patch's sha256. Check it after an upgrade for the patches you expect. The deploy reads the pin from the gitlink (the commit recorded in SplitMind's git tree) and does not check the vendor checkout's baseline against it, so confirm the checkout itself is at that commit.
 
 Deploy also refuses to run on a dirty tree: if SplitMind has uncommitted changes (the submodule does not count), it
 names them and asks you to commit or stash them, or pass `--allow-dirty`. The file then records `"dirty": true`.

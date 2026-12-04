@@ -222,7 +222,7 @@ function setStatus(card, message, kind = "info") {
 /** What to show for a failure: the plain-English sentence with the raw text behind Details, or the raw text if unknown. */
 function errorContent(service, error) {
   const raw = error?.message ?? String(error);
-  const found = explainError({ service, code: error?.code, message: raw, status: error?.status });
+  const found = explainError({ service, code: error?.code, message: raw });
   if (!found) return raw;
   return el(
     "span",
@@ -246,66 +246,162 @@ function popupError(popup) {
   }
 }
 
+// One poll runs at a time, for every card. Starting another cancels the previous one first.
+let poller; // created on first use
+
 function pollUntilConnected(card, service, nickname, popup) {
-  const started = Date.now();
   // Reconnect polls a nickname that already exists: never offer Undo on an established connection.
   const existedBefore = accountsOf(state.connections ?? [], service).some((c) => c.connectionName === nickname);
-  const timer = setInterval(async () => {
-    const failure = popupError(popup);
-    if (failure) {
-      clearInterval(timer);
+  poller ??= createPollController();
+  poller.start({
+    service,
+    nickname,
+    popup,
+    fetchConnections: () => api("GET", "/api/connections"),
+    popupFailure: () => popupError(popup),
+    onFailure: (failure) => {
       popup.close();
       setStatus(card, errorContent(service, failure), "error");
-      return;
-    }
-    try {
-      const connections = await api("GET", "/api/connections");
-      const found = accountsOf(connections, service).find((c) => c.connectionName === nickname);
-      if (found) {
-        clearInterval(timer);
-        state.connections = connections;
-        render();
-        const target = $(`[data-service="${service}"]`);
-        const shown = found.profile?.displayName ?? "";
-        const label = shown ? ` (${shown})` : "";
-        const duplicateOf = existedBefore ? undefined : sameAccountAs(connections, service, nickname);
-        const lookalike = existedBefore || duplicateOf ? undefined : nicknameMismatch(connections, service, nickname);
-        const withUndoKeep = (text, revoke) =>
-          el(
-            "span",
-            {},
-            text,
-            " ",
-            el("button", { type: "button", className: "secondary small", onclick: (event) => {
-                // A duplicate skips the provider revoke: for the same account the new token can share the older
-                // connection's grant. A different (lookalike) account is revoked as usual.
-                event.target.disabled = true;
-                disconnect(target, service, nickname, { confirm: false, revoke });
-              } }, "Undo"),
-            " ",
-            el("button", { type: "button", className: "secondary small", onclick: () => setStatus(target, `Kept ${nickname}.`, "ok") }, "Keep"),
-          );
-        if (duplicateOf) {
-          const name = TITLES[service] ?? service;
-          const text =
-            service === "notion"
-              ? `${nickname} signed in as the same Notion user as ${duplicateOf}. If you meant to connect a different workspace, that's fine: press Keep. If not, Undo removes ${nickname}.`
-              : `${nickname} is the same ${name} account as ${duplicateOf}${label}. Undo removes ${nickname} so you can connect a different account.`;
-          setStatus(target, withUndoKeep(text, false), "warn");
-        } else if (lookalike) {
-          const text = `Connected ${nickname} as ${shown || "an unnamed account"}. That name looks like ${lookalike}'s account. Right?`;
-          setStatus(target, withUndoKeep(text, true), "warn");
-        } else {
-          setStatus(target, `Connected ${nickname}${label}.`, "ok");
-        }
-      } else if (Date.now() - started > 10 * 60_000) {
-        clearInterval(timer);
-        setStatus(card, "Still not connected after 10 minutes. Try Connect again.", "error");
+    },
+    onStatus: (message, kind) => setStatus(card, message, kind),
+    onFound: (found, connections) => {
+      state.connections = connections;
+      render();
+      const target = $(`[data-service="${service}"]`);
+      const model = describeConnected({ service, nickname, connections, existedBefore });
+      if (!model.undo) return setStatus(target, model.text, model.kind);
+      const { revoke } = model.undo;
+      const keepButton = el("button", { type: "button", className: "secondary small", onclick: () => setStatus(target, `Kept ${nickname}.`, "ok") }, "Keep");
+      const undoButton = el(
+        "button",
+        {
+          type: "button",
+          className: "secondary small",
+          onclick: () =>
+            undoConnection({
+              button: undoButton,
+              service,
+              nickname,
+              revoke,
+              // rethrow: a failure must not replace the card's status, or the Undo button disappears.
+              disconnect: (s, n, options) => disconnect(target, s, n, { ...options, rethrow: true }),
+              showStatus: (s, message, kind) => setStatus($(`[data-service="${s}"]`), message, kind),
+              showError: (s, error) => setStatus(target, el("span", {}, errorContent(s, error), " ", undoButton, " ", keepButton), "error"),
+            }),
+        },
+        "Undo",
+      );
+      setStatus(target, el("span", {}, model.text, " ", undoButton, " ", keepButton), model.kind);
+    },
+  });
+}
+
+/**
+ * The one poll for the page. start(poll) cancels the running poll, then checks every 2s until poll.service's
+ * poll.nickname appears (onFound), the sign-in tab closes (one last check, then an error), the callback page reports an
+ * error (onFailure), or 10 minutes pass. A cancelled poll never calls back, even if a fetch of its was in flight.
+ */
+export function createPollController() {
+  let active; // the running poll's { timer, cancelled }
+  const TIMEOUT_MS = 10 * 60_000;
+
+  function cancel() {
+    if (!active) return;
+    active.cancelled = true;
+    clearInterval(active.timer);
+    active = undefined;
+  }
+
+  function start(poll) {
+    cancel();
+    const run = { cancelled: false, timer: undefined };
+    const started = Date.now();
+    const stop = () => {
+      run.cancelled = true;
+      clearInterval(run.timer);
+      if (active === run) active = undefined;
+    };
+    run.timer = setInterval(async () => {
+      if (run.cancelled) return;
+      const failure = poll.popupFailure?.();
+      if (failure) {
+        stop();
+        poll.onFailure?.(failure);
+        return;
       }
-    } catch {
-      // A transient failure; the next tick retries.
-    }
-  }, 2000);
+      try {
+        let connections = await poll.fetchConnections();
+        if (run.cancelled) return;
+        const findIn = (list) => accountsOf(list, poll.service).find((c) => c.connectionName === poll.nickname);
+        let found = findIn(connections);
+        if (!found && poll.popup?.closed) {
+          // The tab may have closed just after the connection was made: look once more before giving up.
+          try {
+            const again = await poll.fetchConnections();
+            if (run.cancelled) return;
+            found = findIn(again);
+            if (found) connections = again;
+          } catch {
+            if (run.cancelled) return;
+          }
+        }
+        if (found) {
+          stop();
+          poll.onFound(found, connections);
+        } else if (poll.popup?.closed) {
+          stop();
+          poll.onStatus("The sign-in tab was closed before finishing. Press Connect to try again.", "error");
+        } else if (Date.now() - started > TIMEOUT_MS) {
+          stop();
+          poll.onStatus("Still not connected after 10 minutes. Try Connect again.", "error");
+        }
+      } catch {
+        // A transient failure; the next tick retries.
+      }
+    }, 2000);
+    active = run;
+  }
+
+  return { start, cancel };
+}
+
+/** What to show once a new connection appeared: { kind, text, undo: { revoke } | undefined (no Undo offered) }. */
+export function describeConnected({ service, nickname, connections, existedBefore }) {
+  const found = accountsOf(connections, service).find((c) => c.connectionName === nickname);
+  const shown = found?.profile?.displayName ?? "";
+  const label = shown ? ` (${shown})` : "";
+  const duplicateOf = existedBefore ? undefined : sameAccountAs(connections, service, nickname);
+  const lookalike = existedBefore || duplicateOf ? undefined : nicknameMismatch(connections, service, nickname);
+  // A duplicate skips the provider revoke: for the same account the new token can share the older connection's
+  // grant. A different (lookalike) account is revoked as usual.
+  if (duplicateOf) {
+    const name = TITLES[service] ?? service;
+    const text =
+      service === "notion"
+        ? `${nickname} signed in as the same Notion user as ${duplicateOf}. If you meant to connect a different workspace, that's fine: press Keep. If not, Undo removes ${nickname}.`
+        : `${nickname} is the same ${name} account as ${duplicateOf}${label}. Undo removes ${nickname} so you can connect a different account.`;
+    return { kind: "warn", text, undo: { revoke: false } };
+  }
+  if (lookalike) {
+    const text = `Connected ${nickname} as ${shown || "an unnamed account"}. That name matches the account on ${lookalike}. Right?`;
+    return { kind: "warn", text, undo: { revoke: true } };
+  }
+  return { kind: "ok", text: `Connected ${nickname}${label}.`, undo: undefined };
+}
+
+/** Undo a just-made connection. Never rejects: a failed disconnect re-enables the button. */
+export async function undoConnection({ button, service, nickname, revoke, disconnect, showStatus, showError }) {
+  button.disabled = true;
+  let removed = false;
+  let failure; // the rejection reason, or undefined when disconnect resolved without removing
+  try {
+    removed = (await disconnect(service, nickname, { confirm: false, revoke })) === true;
+  } catch (error) {
+    failure = error;
+  }
+  if (removed) return showStatus(service, `Removed ${nickname}.`, "ok");
+  button.disabled = false;
+  showError?.(service, failure);
 }
 
 function openPopup() {
@@ -332,13 +428,16 @@ async function startOAuth(card, service, nickname, clientConfig, popup = openPop
   }
 }
 
-async function disconnect(card, service, nickname, { confirm = true, revoke = true } = {}) {
-  if (confirm && !window.confirm(`Disconnect ${nickname}? Claude loses access to it until you connect it again.`)) return;
+async function disconnect(card, service, nickname, { confirm = true, revoke = true, rethrow = false } = {}) {
+  if (confirm && !window.confirm(`Disconnect ${nickname}? Claude loses access to it until you connect it again.`)) return false;
   try {
     await api("DELETE", `/api/connections/${service}`, { connectionName: nickname, revoke });
     await refresh();
+    return true;
   } catch (error) {
+    if (rethrow) throw error;
     setStatus(card, errorContent(service, error), "error");
+    return false;
   }
 }
 
@@ -605,7 +704,7 @@ function render() {
         accountList(card, service),
         needsApp ? null : el("p", { className: "hint" }, HINTS[service]),
         needsApp ? null : connectForm(card, service),
-        el("p", { className: "status", role: "status" }),
+        el("div", { className: "status", role: "status" }),
       ];
       card.append(...parts.filter((part) => part !== null));
       return card;

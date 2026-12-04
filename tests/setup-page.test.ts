@@ -1,12 +1,16 @@
+// Slice S (setup page) test file: pure helpers and static checks on web/setup. The poll controller, Undo and
+// describeConnected behaviour tests live in setup-page-behaviour.test.ts; the Slice R follow-ups to them (R1, R2) are at
+// the bottom of this file.
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installPrivacyPage, installSecurityHeaders, installSetupPage } from "../scripts/deploy.ts";
 import {
   accountsOf,
   apiError,
   callbackError,
+  createPollController,
   explainError,
   nicknameMismatch,
   nicknameProblem,
@@ -16,6 +20,7 @@ import {
   slackCredentials,
   TOKEN_PROVIDERS,
   tokenConnectionBody,
+  undoConnection,
   withGoogleAccountChooser,
 } from "../web/setup/setup.js";
 
@@ -829,5 +834,240 @@ describe("setup page connect-time account check (#60, static)", () => {
 
   it("styles the warn status kind", () => {
     expect(html).toMatch(/\.status\[data-kind="warn"\]/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Slice R of .spec-1126b.md. Driven with stubs and fake timers, like setup-page-behaviour.test.ts.
+
+function deferred<T>() {
+  let resolveIt!: (value: T) => void;
+  let rejectIt!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolveIt = res;
+    rejectIt = rej;
+  });
+  return { promise, resolve: resolveIt, reject: rejectIt };
+}
+
+describe("R1: a failed Undo keeps its Undo button", () => {
+  // SEAM (new): undoConnection({ ..., showError }) where showError(service, error) is called exactly once when the
+  // disconnect fails, and is what puts the error on the CURRENT card for that service while leaving the Undo button in
+  // it. `error` is the rejection reason, or undefined when disconnect resolved false. The page's own disconnect must not
+  // replace the card status for an Undo (that is what removed the button), so the page's wrapper makes it reject or
+  // stay silent. undoConnection itself never writes the error through showStatus, and never calls showStatus "ok".
+  function setup(disconnect: (...args: unknown[]) => Promise<unknown>) {
+    const button = { disabled: false };
+    const seenWhenErrorShown: boolean[] = [];
+    const showStatus = vi.fn();
+    const showError = vi.fn((..._args: unknown[]) => void seenWhenErrorShown.push(button.disabled));
+    const spy = vi.fn(disconnect);
+    const run = (revoke = true, service = "gmail", nickname = "second") =>
+      undoConnection({ button, service, nickname, revoke, disconnect: spy, showStatus, showError } as never);
+    return { button, showStatus, showError, disconnect: spy, seenWhenErrorShown, run };
+  }
+
+  it("a rejected disconnect: the error is shown on the card and the button is enabled when it is", async () => {
+    const failure = new Error("revoke failed");
+    const s = setup(async () => {
+      throw failure;
+    });
+    await expect(s.run()).resolves.toBeUndefined();
+    expect(s.showError).toHaveBeenCalledTimes(1);
+    expect(s.showError).toHaveBeenCalledWith("gmail", failure);
+    expect(s.seenWhenErrorShown).toEqual([false]);
+    expect(s.button.disabled).toBe(false);
+    expect(s.showStatus).not.toHaveBeenCalled();
+  });
+
+  it("a disconnect that reports failure (false): the error is shown on the card and the button is enabled", async () => {
+    const s = setup(async () => false);
+    await s.run();
+    expect(s.showError).toHaveBeenCalledTimes(1);
+    expect(s.showError.mock.calls[0]![0]).toBe("gmail");
+    expect(s.seenWhenErrorShown).toEqual([false]);
+    expect(s.button.disabled).toBe(false);
+    expect(s.showStatus).not.toHaveBeenCalled();
+  });
+
+  it("stays disabled until the failure is known, then the error is shown", async () => {
+    const gate = deferred<boolean>();
+    const s = setup(() => gate.promise);
+    const running = s.run();
+    await Promise.resolve();
+    expect(s.button.disabled).toBe(true);
+    expect(s.showError).not.toHaveBeenCalled();
+    gate.reject(new Error("later"));
+    await running;
+    expect(s.showError).toHaveBeenCalledTimes(1);
+    expect(s.button.disabled).toBe(false);
+  });
+
+  it.each([true, false])("pressing Undo again after a failure calls disconnect again with the same arguments (revoke %s)", async (revoke) => {
+    let attempts = 0;
+    const s = setup(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("first attempt fails");
+      return true;
+    });
+    await s.run(revoke, "notion", "home");
+    await s.run(revoke, "notion", "home");
+    expect(s.disconnect).toHaveBeenCalledTimes(2);
+    expect(s.disconnect.mock.calls[0]).toEqual(["notion", "home", { confirm: false, revoke }]);
+    expect(s.disconnect.mock.calls[1]).toEqual(["notion", "home", { confirm: false, revoke }]);
+    // the retry succeeded: the unchanged success path, and the error was shown only for the first attempt
+    expect(s.showError).toHaveBeenCalledTimes(1);
+    expect(s.showStatus).toHaveBeenCalledTimes(1);
+    expect(s.showStatus).toHaveBeenCalledWith("notion", "Removed home.", "ok");
+  });
+
+  it("a successful Undo is unchanged: Removed <nickname>., kind ok, no error shown", async () => {
+    const s = setup(async () => true);
+    await s.run(false, "gmail", "second");
+    expect(s.showStatus).toHaveBeenCalledTimes(1);
+    expect(s.showStatus).toHaveBeenCalledWith("gmail", "Removed second.", "ok");
+    expect(s.showError).not.toHaveBeenCalled();
+  });
+});
+
+describe("R2: the poll re-fetches once when it first sees the tab closed", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const TICK = 2000;
+  const CLOSED = "The sign-in tab was closed before finishing. Press Connect to try again.";
+  const tick = (ms = TICK) => vi.advanceTimersByTimeAsync(ms);
+
+  function makePoll(fetches: Array<Row[] | Error | Promise<Row[]>>, closed = true) {
+    const queue = [...fetches];
+    const fetchConnections = vi.fn(async () => {
+      const next = queue.shift() ?? [];
+      if (next instanceof Error) throw next;
+      return next;
+    });
+    const popup = { closed, close: vi.fn() };
+    const onFound = vi.fn();
+    const onStatus = vi.fn();
+    return { poll: { service: "gmail", nickname: "home", popup, fetchConnections, onFound, onStatus }, popup, fetchConnections, onFound, onStatus };
+  }
+
+  it("a stale first fetch misses the connection, the re-fetch sees it: normal success path", async () => {
+    const list = [row("gmail", "other"), row("gmail", "home", "h@example.com")];
+    const a = makePoll([[], list]);
+    createPollController().start(a.poll);
+    await tick();
+    expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+    expect(a.onFound).toHaveBeenCalledTimes(1);
+    expect(a.onFound.mock.calls[0]![0]).toMatchObject({ connectionName: "home" });
+    expect(a.onFound.mock.calls[0]![1]).toEqual(list);
+    expect(a.onStatus).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    await tick(TICK * 5);
+    expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+  });
+
+  it("still absent after the re-fetch: stops and shows the closed-tab error on the card", async () => {
+    const a = makePoll([[], [row("gmail", "other")]]);
+    createPollController().start(a.poll);
+    await tick();
+    expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+    expect(a.onStatus).toHaveBeenCalledTimes(1);
+    expect(a.onStatus).toHaveBeenCalledWith(CLOSED, "error");
+    expect(a.onFound).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the re-fetch throws: treated as absent (closed-tab error, not a success, not a silent retry)", async () => {
+    const a = makePoll([[], new Error("network")]);
+    createPollController().start(a.poll);
+    await tick();
+    expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+    expect(a.onStatus).toHaveBeenCalledTimes(1);
+    expect(a.onStatus).toHaveBeenCalledWith(CLOSED, "error");
+    expect(a.onFound).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    await tick(TICK * 5);
+    expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+    expect(a.onStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("at most one extra fetch per poll, however long it keeps running afterwards", async () => {
+    const a = makePoll([[], [], [], []]);
+    createPollController().start(a.poll);
+    await tick(TICK * 10);
+    expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+  });
+
+  it("the first fetch already has the connection: no extra fetch", async () => {
+    const a = makePoll([[row("gmail", "home")], []]);
+    createPollController().start(a.poll);
+    await tick();
+    expect(a.fetchConnections).toHaveBeenCalledTimes(1);
+    expect(a.onFound).toHaveBeenCalledTimes(1);
+    expect(a.onStatus).not.toHaveBeenCalled();
+  });
+
+  it("the tab is still open: one fetch per tick, no extra fetch", async () => {
+    const a = makePoll([[], [], []], false);
+    createPollController().start(a.poll);
+    await tick(TICK * 3);
+    expect(a.fetchConnections).toHaveBeenCalledTimes(3);
+    expect(a.onStatus).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+  });
+
+  it("the tab is open on one tick and closed on the next: the extra fetch happens on the tick that sees it closed", async () => {
+    const a = makePoll([[], [], [row("gmail", "home")]], false);
+    createPollController().start(a.poll);
+    await tick();
+    expect(a.fetchConnections).toHaveBeenCalledTimes(1);
+    a.popup.closed = true;
+    await tick();
+    expect(a.fetchConnections).toHaveBeenCalledTimes(3);
+    expect(a.onFound).toHaveBeenCalledTimes(1);
+    expect(a.onStatus).not.toHaveBeenCalled();
+  });
+
+  describe("a cancelled poll never writes a status, including after the re-fetch", () => {
+    /** A poll whose popup is closed, whose first fetch returns [] at once and whose re-fetch waits on `gate`. */
+    function gatedRefetch() {
+      const gate = deferred<Row[]>();
+      const a = makePoll([[], gate.promise]);
+      return { a, gate };
+    }
+
+    it.each([
+      ["resolves with the connection", (gate: ReturnType<typeof deferred<Row[]>>) => gate.resolve([row("gmail", "home")])],
+      ["resolves without it", (gate: ReturnType<typeof deferred<Row[]>>) => gate.resolve([])],
+      ["rejects", (gate: ReturnType<typeof deferred<Row[]>>) => gate.reject(new Error("network"))],
+    ])("a newer poll starts while the re-fetch is in flight, and the re-fetch %s", async (_name, settle) => {
+      const poller = createPollController();
+      const { a, gate } = gatedRefetch();
+      poller.start(a.poll);
+      await tick();
+      expect(a.fetchConnections).toHaveBeenCalledTimes(2); // the re-fetch is now pending
+      const b = makePoll([], false);
+      b.poll.service = "notion";
+      b.poll.nickname = "work";
+      poller.start(b.poll);
+      settle(gate);
+      await tick(0);
+      expect(a.onFound).not.toHaveBeenCalled();
+      expect(a.onStatus).not.toHaveBeenCalled();
+      expect(a.popup.close).not.toHaveBeenCalled();
+    });
+
+    it("cancel() while the re-fetch is in flight silences it", async () => {
+      const poller = createPollController();
+      const { a, gate } = gatedRefetch();
+      poller.start(a.poll);
+      await tick();
+      poller.cancel();
+      gate.resolve([]);
+      await tick(TICK * 3);
+      expect(a.onFound).not.toHaveBeenCalled();
+      expect(a.onStatus).not.toHaveBeenCalled();
+      expect(a.fetchConnections).toHaveBeenCalledTimes(2);
+    });
   });
 });
