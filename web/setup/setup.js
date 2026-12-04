@@ -271,6 +271,7 @@ function pollUntilConnected(card, service, nickname, popup) {
       const model = describeConnected({ service, nickname, connections, existedBefore });
       if (!model.undo) return setStatus(target, model.text, model.kind);
       const { revoke } = model.undo;
+      const keepButton = el("button", { type: "button", className: "secondary small", onclick: () => setStatus(target, `Kept ${nickname}.`, "ok") }, "Keep");
       const undoButton = el(
         "button",
         {
@@ -282,13 +283,14 @@ function pollUntilConnected(card, service, nickname, popup) {
               service,
               nickname,
               revoke,
-              disconnect: (s, n, options) => disconnect(target, s, n, options),
+              // rethrow: a failure must not replace the card's status, or the Undo button disappears.
+              disconnect: (s, n, options) => disconnect(target, s, n, { ...options, rethrow: true }),
               showStatus: (s, message, kind) => setStatus($(`[data-service="${s}"]`), message, kind),
+              showError: (s, error) => setStatus(target, el("span", {}, errorContent(s, error), " ", undoButton, " ", keepButton), "error"),
             }),
         },
         "Undo",
       );
-      const keepButton = el("button", { type: "button", className: "secondary small", onclick: () => setStatus(target, `Kept ${nickname}.`, "ok") }, "Keep");
       setStatus(target, el("span", {}, model.text, " ", undoButton, " ", keepButton), model.kind);
     },
   });
@@ -328,9 +330,21 @@ export function createPollController() {
         return;
       }
       try {
-        const connections = await poll.fetchConnections();
+        let connections = await poll.fetchConnections();
         if (run.cancelled) return;
-        const found = accountsOf(connections, poll.service).find((c) => c.connectionName === poll.nickname);
+        const findIn = (list) => accountsOf(list, poll.service).find((c) => c.connectionName === poll.nickname);
+        let found = findIn(connections);
+        if (!found && poll.popup?.closed) {
+          // The tab may have closed just after the connection was made: look once more before giving up.
+          try {
+            const again = await poll.fetchConnections();
+            if (run.cancelled) return;
+            found = findIn(again);
+            if (found) connections = again;
+          } catch {
+            if (run.cancelled) return;
+          }
+        }
         if (found) {
           stop();
           poll.onFound(found, connections);
@@ -376,16 +390,18 @@ export function describeConnected({ service, nickname, connections, existedBefor
 }
 
 /** Undo a just-made connection. Never rejects: a failed disconnect re-enables the button. */
-export async function undoConnection({ button, service, nickname, revoke, disconnect, showStatus }) {
+export async function undoConnection({ button, service, nickname, revoke, disconnect, showStatus, showError }) {
   button.disabled = true;
   let removed = false;
+  let failure; // the rejection reason, or undefined when disconnect resolved without removing
   try {
     removed = (await disconnect(service, nickname, { confirm: false, revoke })) === true;
-  } catch {
-    removed = false;
+  } catch (error) {
+    failure = error;
   }
-  if (removed) showStatus(service, `Removed ${nickname}.`, "ok");
-  else button.disabled = false;
+  if (removed) return showStatus(service, `Removed ${nickname}.`, "ok");
+  button.disabled = false;
+  showError?.(service, failure);
 }
 
 function openPopup() {
@@ -412,13 +428,14 @@ async function startOAuth(card, service, nickname, clientConfig, popup = openPop
   }
 }
 
-async function disconnect(card, service, nickname, { confirm = true, revoke = true } = {}) {
+async function disconnect(card, service, nickname, { confirm = true, revoke = true, rethrow = false } = {}) {
   if (confirm && !window.confirm(`Disconnect ${nickname}? Claude loses access to it until you connect it again.`)) return false;
   try {
     await api("DELETE", `/api/connections/${service}`, { connectionName: nickname, revoke });
     await refresh();
     return true;
   } catch (error) {
+    if (rethrow) throw error;
     setStatus(card, errorContent(service, error), "error");
     return false;
   }

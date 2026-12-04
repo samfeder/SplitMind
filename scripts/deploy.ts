@@ -416,7 +416,7 @@ export function writeVersionFile(repoRoot: string, webDist: string, info: Versio
 
 /** The refusal message for a dirty tree, naming the first few paths. */
 export function dirtyTreeMessage(state: GitState): string {
-  if (state.kind === "unreadable") return "not a git repository, or it has no commits yet; commit or stash them, or pass --allow-dirty";
+  if (state.kind === "unreadable") return "not a git repository, or it has no commits yet; pass --allow-dirty to deploy anyway";
   const paths = state.dirtyPaths;
   const shown = paths.slice(0, 5).join(", ") + (paths.length > 5 ? ` and ${paths.length - 5} more` : "");
   return `uncommitted changes in the SplitMind tree (${shown}); commit or stash them, or pass --allow-dirty`;
