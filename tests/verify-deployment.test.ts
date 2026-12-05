@@ -6,6 +6,7 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { httpRegexLiterals } from "./regex-literals.ts";
+import * as verifyModule from "../scripts/verify-deployment.ts";
 import { cleanPastedSecret, originMismatch, tokenSafeOrigin, verify as verifyDeployment } from "../scripts/verify-deployment.ts";
 
 // Runs the real scripts/verify-deployment.ts against a stand-in Worker: a local HTTP server that answers like
@@ -2681,6 +2682,39 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
     });
   });
 
+  // #1506 T1: a state file that is a symlink to itself exists as a link, and reading it fails with ELOOP. Same refusal as any
+  // other unreadable file; no request is made. (Passes on main since #1501; pinned here so the loadState export cannot regress it.)
+  describe("#1506 T1: the state file is a symlink loop", () => {
+    const STATE = () => join(dir, "splitmind.local.json");
+    const CANNOT = "cannot be read (ELOOP)";
+    const loop = () => symlinkSync("splitmind.local.json", STATE());
+
+    it("--origin, not interactive, no --trust-origin: exit 2 with the unreadable refusal naming ELOOP, zero requests (#1506)", async () => {
+      loop();
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(UNREADABLE_REFUSAL(CANNOT, origin));
+      expect(result.stdout).not.toContain("Verifying");
+      noCrash(result.stderr);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("no --origin: exit 2 'is unreadable (cannot be read (ELOOP)); pass --origin ...', zero requests (#1506)", async () => {
+      loop();
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NO_ORIGIN(CANNOT));
+      noCrash(result.stderr);
+      expect(recorded()).toEqual([]);
+    });
+  });
+
   describe("A3: origins are compared exactly; there is no trailing-slash rule", () => {
     it("a saved origin https://x.example/ (no --origin): exit 2 with the canonical-form problem, zero requests", async () => {
       save("https://x.example/");
@@ -3453,5 +3487,247 @@ describe("verify() marks authentication refusals of a just-set secret as authFai
 
       expectFlags(checks, [], ["a client with a non-Claude redirect URI can't register"]);
     });
+  });
+});
+
+// #1506 G1: every URL verify builds from a path is checked against the origin it was given BEFORE fetch, so a path that
+// resolves elsewhere (protocol-relative, backslash, absolute, another port) makes no request and no token leaves.
+// Reached through the module namespace so a missing export fails only these tests, not the whole file.
+function exported<T>(name: string): T {
+  const value = (verifyModule as Record<string, unknown>)[name];
+  if (typeof value !== "function") throw new Error(`#1506: scripts/verify-deployment.ts does not export a function named ${name}`);
+  return value as T;
+}
+
+describe("sameOriginUrl and request refuse a URL that leaves the origin (#1506 G1)", () => {
+  type SameOriginUrl = (path: string, origin: string) => URL;
+  type Request = (origin: string, method: string, path: string, token?: string, body?: unknown) => Promise<{ status: number; text: string }>;
+  const HTTPS = "https://splitmind.example";
+  const LOOPBACK = "http://127.0.0.1:8787";
+  const TOKEN = "SECRET-TOKEN-1506-abcdef";
+  const servers: Server[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await Promise.all(servers.splice(0).map((server) => new Promise((done) => server.close(done))));
+  });
+
+  async function listen(seen: { url: string; authorization: string | undefined }[]): Promise<string> {
+    const server = createServer((req, res) => {
+      seen.push({ url: req.url ?? "", authorization: req.headers.authorization });
+      res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    });
+    servers.push(server);
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  // [path, origin, the origin that path resolves to], written out as literals.
+  const ESCAPES: [string, string, string][] = [
+    ["//evil.example/x", HTTPS, "https://evil.example"],
+    ["/\\evil.example/x", HTTPS, "https://evil.example"],
+    ["https://evil.example/x", HTTPS, "https://evil.example"],
+    ["http://127.0.0.1:1/x", LOOPBACK, "http://127.0.0.1:1"],
+    ["//evil.example/x", LOOPBACK, "http://evil.example"],
+    ["http://splitmind.example/x", HTTPS, "http://splitmind.example"],
+    // Lookalikes that a prefix check on the href would let through: userinfo, and a longer host that starts with the origin.
+    ["https://splitmind.example@evil.example/x", HTTPS, "https://evil.example"],
+    ["https://splitmind.example.evil/x", HTTPS, "https://splitmind.example.evil"],
+  ];
+
+  for (const [path, origin, resolved] of ESCAPES) {
+    it(`sameOriginUrl(${JSON.stringify(path)}, ${origin}) throws 'refusing to send to ${resolved}: not ${origin}' (#1506)`, () => {
+      const sameOriginUrl = exported<SameOriginUrl>("sameOriginUrl");
+
+      expect(() => sameOriginUrl(path, origin)).toThrow(new Error(`refusing to send to ${resolved}: not ${origin}`));
+    });
+  }
+
+  const STAYS: [string, string, string][] = [
+    ["/health", HTTPS, "https://splitmind.example/health"],
+    ["/v1/actions/a%2Fb", HTTPS, "https://splitmind.example/v1/actions/a%2Fb"],
+    ["/v1/actions/..", HTTPS, "https://splitmind.example/v1/"],
+    ["/v1/actions/..", LOOPBACK, "http://127.0.0.1:8787/v1/"],
+    ["/mcp", `${HTTPS}/`, "https://splitmind.example/mcp"],
+  ];
+
+  for (const [path, origin, href] of STAYS) {
+    it(`sameOriginUrl(${JSON.stringify(path)}, ${origin}) returns the URL ${href} (#1506)`, () => {
+      const sameOriginUrl = exported<SameOriginUrl>("sameOriginUrl");
+
+      const url = sameOriginUrl(path, origin);
+
+      expect(url).toBeInstanceOf(URL);
+      expect(url.href).toBe(href);
+    });
+  }
+
+  // #1506 G2: an opaque expected origin ("null") would equal an opaque resolved one, so the guard refuses it itself and does
+  // not rely on originProblem having run first. The message never echoes the origin.
+  const OPAQUE = "refusing to send: the origin is not an http(s) origin";
+  const OPAQUE_CASES: [string, string][] = [
+    ["/x", "file:///tmp/x"],
+    ["//evil.example/x", "foo:bar"],
+    ["/x", "data:text/plain,hello"],
+  ];
+
+  for (const [path, origin] of OPAQUE_CASES) {
+    it(`sameOriginUrl(${JSON.stringify(path)}, ${origin}) throws '${OPAQUE}' (#1506 G2)`, () => {
+      const sameOriginUrl = exported<SameOriginUrl>("sameOriginUrl");
+
+      expect(() => sameOriginUrl(path, origin)).toThrow(new Error(OPAQUE));
+    });
+  }
+
+  for (const [path, origin] of OPAQUE_CASES) {
+    it(`request(${origin}, GET, ${JSON.stringify(path)}, token) rejects with the opaque-origin message, fetch 0 times, no token in it (#1506 G2)`, async () => {
+      const request = exported<Request>("request");
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+      const error = await request(origin, "GET", path, TOKEN).then(
+        () => undefined,
+        (caught: unknown) => caught as Error,
+      );
+
+      expect(error, "request should have rejected").toBeInstanceOf(Error);
+      expect(error!.message).toBe(OPAQUE);
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+      expect(String(error) + (error!.stack ?? "")).not.toContain(TOKEN);
+    });
+  }
+
+  it("request(origin, GET, //evil.example/x, token) rejects with the refusal and calls fetch 0 times (#1506)", async () => {
+    const request = exported<Request>("request");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+    const error = await request(HTTPS, "GET", "//evil.example/x", TOKEN).then(
+      () => undefined,
+      (caught: unknown) => caught as Error,
+    );
+
+    expect(error, "request should have rejected").toBeInstanceOf(Error);
+    expect(error!.message).toBe("refusing to send to https://evil.example: not https://splitmind.example");
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+    expect(String(error) + (error!.stack ?? "")).not.toContain(TOKEN);
+  });
+
+  it("request with a body and token to a different port: rejects, fetch 0 times, the token in no message (#1506)", async () => {
+    const request = exported<Request>("request");
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+    const error = await request(LOOPBACK, "POST", "http://127.0.0.1:1/api/runtime-tokens", TOKEN, { name: "x" }).then(
+      () => undefined,
+      (caught: unknown) => caught as Error,
+    );
+
+    expect(error, "request should have rejected").toBeInstanceOf(Error);
+    expect(error!.message).toBe("refusing to send to http://127.0.0.1:1: not http://127.0.0.1:8787");
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+    expect(error!.message).not.toContain(TOKEN);
+  });
+
+  it("two real servers: a path naming the second sends nothing to either, and the token never leaves (#1506)", async () => {
+    const request = exported<Request>("request");
+    const first: { url: string; authorization: string | undefined }[] = [];
+    const second: { url: string; authorization: string | undefined }[] = [];
+    const origin = await listen(first);
+    const elsewhere = await listen(second);
+
+    const attempts = await Promise.all(
+      [`${elsewhere}/steal`, `//${new URL(elsewhere).host}/steal`, `/\\${new URL(elsewhere).host}/steal`].map((path) =>
+        request(origin, "GET", path, TOKEN).then(
+          () => "sent",
+          (caught: unknown) => (caught as Error).message,
+        ),
+      ),
+    );
+
+    for (const attempt of attempts) {
+      expect(attempt).toBe(`refusing to send to ${elsewhere}: not ${origin}`);
+    }
+    expect(first).toEqual([]);
+    expect(second).toEqual([]);
+  });
+
+  it("control: request to a same-origin path still goes out with its token and returns the answer (#1506)", async () => {
+    const request = exported<Request>("request");
+    const seen: { url: string; authorization: string | undefined }[] = [];
+    const origin = await listen(seen);
+
+    const result = await request(origin, "GET", "/health", TOKEN);
+
+    expect(result.status).toBe(200);
+    expect(seen).toEqual([{ url: "/health", authorization: `Bearer ${TOKEN}` }]);
+  });
+
+  it("no raw fetch(new URL(path, origin)) is left in verify-deployment.ts: every path-built URL goes through the guard (#1506)", () => {
+    const source = readFileSync(join(import.meta.dirname, "..", "scripts", "verify-deployment.ts"), "utf8");
+
+    expect(source).toContain("export function sameOriginUrl");
+    expect(source).not.toContain("fetch(new URL(");
+    expect(source.match(/sameOriginUrl\(/g)?.length ?? 0).toBeGreaterThanOrEqual(4); // its definition and request, callTool, formPost
+  });
+});
+
+describe("loadState reads deploy's state file and says why it cannot (#1506 T1)", () => {
+  type LoadState = (path: string) => unknown;
+  const asRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "splitmind-loadstate-1506-"));
+  });
+
+  afterEach(() => {
+    if (existsSync(join(dir, "locked"))) chmodSync(join(dir, "locked"), 0o700); // so rmSync can enter it
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("a path under a regular file is { unreadable: 'cannot be read (ENOTDIR)' } (#1506)", () => {
+    const loadState = exported<LoadState>("loadState");
+    writeFileSync(join(dir, "file"), "x");
+
+    expect(loadState(join(dir, "file", "splitmind.local.json"))).toEqual({ unreadable: "cannot be read (ENOTDIR)" });
+  });
+
+  it("a missing path is undefined (#1506)", () => {
+    const loadState = exported<LoadState>("loadState");
+
+    expect(loadState(join(dir, "splitmind.local.json"))).toBeUndefined();
+  });
+
+  it("a symlink that points at itself is { unreadable: 'cannot be read (ELOOP)' } (#1506)", () => {
+    const loadState = exported<LoadState>("loadState");
+    symlinkSync("splitmind.local.json", join(dir, "splitmind.local.json"));
+
+    expect(loadState(join(dir, "splitmind.local.json"))).toEqual({ unreadable: "cannot be read (ELOOP)" });
+  });
+
+  it("a dangling symlink is { unreadable: 'cannot be read (ENOENT)' }, not undefined (#1506)", () => {
+    const loadState = exported<LoadState>("loadState");
+    symlinkSync(join(dir, "nowhere.json"), join(dir, "splitmind.local.json"));
+
+    expect(loadState(join(dir, "splitmind.local.json"))).toEqual({ unreadable: "cannot be read (ENOENT)" });
+  });
+
+  it.skipIf(asRoot)("a path inside a chmod 000 directory is { unreadable: 'cannot be read (EACCES)' } (#1506)", () => {
+    const loadState = exported<LoadState>("loadState");
+    mkdirSync(join(dir, "locked"));
+    writeFileSync(join(dir, "locked", "splitmind.local.json"), "{}");
+    chmodSync(join(dir, "locked"), 0o000);
+
+    expect(loadState(join(dir, "locked", "splitmind.local.json"))).toEqual({ unreadable: "cannot be read (EACCES)" });
+  });
+
+  it("controls: a valid file is its parsed object; bad JSON and a non-object keep their own reasons (#1506)", () => {
+    const loadState = exported<LoadState>("loadState");
+    const path = join(dir, "splitmind.local.json");
+
+    writeFileSync(path, '{"origin":"https://a.example","lastTargets":["https://a.example"]}');
+    expect(loadState(path)).toEqual({ origin: "https://a.example", lastTargets: ["https://a.example"] });
+    writeFileSync(path, "{not json");
+    expect(loadState(path)).toEqual({ unreadable: "not valid JSON" });
+    writeFileSync(path, "[]");
+    expect(loadState(path)).toEqual({ unreadable: "not a JSON object" });
   });
 });

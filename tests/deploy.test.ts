@@ -16,6 +16,7 @@ import {
   verifyRetryMs,
   workersDevOrigin,
 } from "../scripts/deploy.ts";
+import * as deployModule from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 import { httpRegexLiterals, regexLiterals } from "./regex-literals.ts";
 
@@ -6635,5 +6636,42 @@ describe("verify retries only on auth-class failures (#221 item 5)", { timeout: 
       expect(result.stdout).not.toContain("retrying once");
       expect(tokenPosts()).toBe(1);
     });
+  });
+});
+
+// #1506 T2: one predicate for "plain http to this machine": http, and hostname exactly 127.0.0.1 or [::1].
+describe("isLoopbackHttp (#1506 T2)", () => {
+  const isLoopbackHttp = (url: URL): boolean => {
+    const value = (deployModule as Record<string, unknown>).isLoopbackHttp;
+    if (typeof value !== "function") throw new Error("#1506: scripts/deploy.ts does not export a function named isLoopbackHttp");
+    return (value as (url: URL) => boolean)(url);
+  };
+
+  const CASES: [string, boolean][] = [
+    ["http://127.0.0.1", true],
+    ["http://127.0.0.1:8787", true],
+    ["http://[::1]", true],
+    ["http://[::1]:8787", true],
+    ["https://127.0.0.1", false],
+    ["https://[::1]:8787", false],
+    ["http://localhost", false],
+    ["http://localhost:8787", false],
+    ["http://127.0.0.1.example", false],
+    ["http://127.0.0.2", false],
+    ["http://0.0.0.0", false],
+    ["https://splitmind.example", false],
+  ];
+
+  for (const [origin, expected] of CASES) {
+    it(`isLoopbackHttp(new URL(${JSON.stringify(origin)})) is ${expected} (#1506)`, () => {
+      expect(isLoopbackHttp(new URL(origin))).toBe(expected);
+    });
+  }
+
+  it("agrees with originProblem: an http origin passes originProblem(loopbackHttp: true) exactly when it is loopback http (#1506)", () => {
+    for (const [origin, expected] of CASES.filter(([origin]) => origin.startsWith("http:"))) {
+      expect(originProblem(origin, { loopbackHttp: true }) === undefined, origin).toBe(expected);
+      expect(isLoopbackHttp(new URL(origin)), origin).toBe(expected);
+    }
   });
 });

@@ -61,7 +61,12 @@ export function originProblem(origin: string, options: { loopbackHttp: boolean }
   if (url.protocol === "https:") return undefined;
   if (url.protocol !== "http:") return "use https";
   if (!options.loopbackHttp) return "use https";
-  return ["127.0.0.1", "[::1]"].includes(url.hostname) ? undefined : "use https (plain http only for 127.0.0.1 or [::1])";
+  return isLoopbackHttp(url) ? undefined : "use https (plain http only for 127.0.0.1 or [::1])";
+}
+
+/** True for plain http to a loopback IP (127.0.0.1 or [::1]); localhost goes through the OS resolver, so it is not. */
+export function isLoopbackHttp(url: URL): boolean {
+  return url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname);
 }
 
 /** An admin token is sent in an Authorization header, so it must be printable ASCII (no spaces or controls). */
@@ -1004,9 +1009,9 @@ async function main(): Promise<number> {
   const cannotVerifyLine = `==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`;
   // The origin may not parse (the checks below refuse it); only a parsed http loopback host is "a local server".
   const originUrl = URL.canParse(state.origin) ? new URL(state.origin) : undefined;
-  const isLoopbackHttp = originUrl?.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(originUrl.hostname);
-  const originNote = isLoopbackHttp ? "a local server" : "a custom domain routed in the dashboard";
+  const originNote = originUrl && isLoopbackHttp(originUrl) ? "a local server" : "a custom domain routed in the dashboard";
   const skippedLine = `==> Deployed, but verify did not run. If ${state.origin} is right (${originNote}), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
+  // A non-canonical loopback spelling never reaches the skip line: originProblem sends it to the "verify cannot run" line first.
   if (!adminToken) {
     if (originProblem(state.origin, { loopbackHttp: true })) {
       console.log(cannotVerifyLine);
