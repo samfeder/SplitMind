@@ -797,7 +797,7 @@ describe("npm run verify asks before sending the admin token to an origin deploy
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function save(origin: string | undefined, lastTargets?: string[]): void {
+  function save(origin: string | undefined, lastTargets?: unknown): void {
     writeFileSync(
       join(dir, "splitmind.local.json"),
       JSON.stringify({ workerName: "splitmind", ...(origin === undefined ? {} : { origin }), ...(lastTargets === undefined ? {} : { lastTargets }) }),
@@ -1224,6 +1224,54 @@ describe("npm run verify asks before sending the admin token to an origin deploy
         expect(countedRequests).toEqual([]);
       });
 
+      it("R6: an explicit --origin equal to the saved one is asked about too, with the lastTargets question", async () => {
+        const origin = await startCounting();
+        save(origin, [WORKERS_DEV]);
+
+        const result = await runTty("n\r", ["--origin", origin]);
+
+        expect(result.transcript).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+        expect(result.transcript).toContain(DECLINED);
+        expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("R6: a yes to that question goes ahead", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        save(origin, [WORKERS_DEV]);
+
+        const result = await runTty("y\r", ["--origin", origin]);
+
+        expect(result.transcript).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+        expect(result.transcript).toContain("All 28 checks passed.");
+        expect(result.status).toBe(0);
+      });
+
+      it("R7/E4: an explicit --origin among lastTargets with a different saved origin: no question at all", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        save("https://typo.example", [origin]);
+
+        const result = await runTty("n\r", ["--origin", origin]);
+
+        expect(result.transcript).not.toContain("[y/N]");
+        expect(result.transcript).toContain("All 28 checks passed.");
+        expect(result.status).toBe(0);
+      });
+
+      for (const [name, value] of [["null", null], ['"x"', "x"], ["[1]", [1]]] as [string, unknown][]) {
+        it(`R5: a lastTargets of ${name} is asked about as an empty list`, async () => {
+          const origin = await startCounting();
+          save(origin, value);
+
+          const result = await runTty("n\r", []);
+
+          expect(result.transcript).toContain(TARGET_QUESTION(origin, "none"));
+          expect(result.transcript).not.toMatch(/TypeError/);
+          expect(result.status).toBe(2);
+          expect(countedRequests).toEqual([]);
+        });
+      }
+
       it("--trust-origin: no question, the run goes ahead", async () => {
         const origin = await startWorker({ proxyOpen: false });
         save(origin, [WORKERS_DEV]);
@@ -1395,14 +1443,124 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(result.stderr).not.toContain("was not among");
     });
 
-    it("an explicit --origin equal to the saved one is the user's own choice: no lastTargets question", async () => {
-      const origin = await startWorker({ proxyOpen: false });
+    it("R6: an explicit --origin equal to the saved one is held to lastTargets too: not among them, it is refused (exit 2, nothing sent)", async () => {
+      const origin = await startCounting();
       save(origin, [WORKERS_DEV]);
 
       const result = await run(["--origin", origin]);
 
-      expect(result.stderr).not.toContain("was not among the last deploy's targets");
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(origin, WORKERS_DEV));
+      expect(result.stdout).not.toContain("Verifying");
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("E2: --origin <the saved typo> with the typo not in lastTargets: exit 2, the lastTargets message, zero requests", async () => {
+      save(SAVED, [WORKERS_DEV]);
+
+      const result = await run(["--origin", SAVED], ADMIN, withRecorder());
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(SAVED, WORKERS_DEV));
+      expect(result.stderr).not.toContain("is not the origin saved by deploy");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("E2 with a trailing slash on the saved origin: still the same origin, still refused", async () => {
+      save(`${SAVED}/`, [WORKERS_DEV]);
+
+      const result = await run(["--origin", SAVED], ADMIN, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(SAVED, WORKERS_DEV));
+      expect(recorded()).toEqual([]);
+    });
+
+    it("an explicit --origin equal to the saved one that IS among lastTargets runs", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin, [WORKERS_DEV, origin]);
+
+      const result = await run(["--origin", origin]);
+
       expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+    });
+
+    it("--trust-origin skips the lastTargets refusal for an explicit --origin equal to the saved one", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin, [WORKERS_DEV]);
+
+      const result = await run(["--origin", origin, "--trust-origin"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+    });
+
+    it("R7/E4: an explicit --origin that IS among lastTargets skips both questions, even though deploy saved a different origin", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save("https://typo.example", [origin]);
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.stderr).not.toContain("is not the origin saved by deploy");
+      expect(result.stderr).not.toContain("was not among the last deploy's targets");
+      expect(result.stdout).toContain(`Verifying ${origin}`);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.status, result.stderr).toBe(0);
+    });
+
+    it("R7: the same when the lastTargets entry carries one trailing slash", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save("https://typo.example", [`${origin}/`]);
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+    });
+
+    it("R7: an explicit --origin that is neither the saved origin nor among lastTargets is still refused with the saved-origin message", async () => {
+      save(SAVED, [WORKERS_DEV]);
+
+      const result = await run(["--origin", OTHER], ADMIN, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(REFUSAL(OTHER, SAVED));
+      expect(recorded()).toEqual([]);
+    });
+
+    describe("R5: a lastTargets that is present but not an array of strings counts as empty, never as missing", () => {
+      const malformed: [string, unknown][] = [
+        ["null", null],
+        ['the string "x"', "x"],
+        ["[1]", [1]],
+        ["an object", { 0: WORKERS_DEV }],
+        ["a number", 5],
+      ];
+      for (const [name, value] of malformed) {
+        for (const args of [[], ["--origin", SAVED]]) {
+          it(`${name}${args.length ? " with an explicit --origin equal to the saved one" : ""}: exit 2 with the lastTargets message (none), zero requests, no crash`, async () => {
+            save(SAVED, value);
+
+            const result = await run(args, ADMIN, withRecorder());
+
+            expect(result.stderr).not.toMatch(/TypeError|is not a function|\n\s+at /);
+            expect(result.status, result.stdout + result.stderr).toBe(2);
+            expect(result.stderr).toContain(NOT_TARGET(SAVED, "none"));
+            expect(recorded()).toEqual([]);
+          });
+        }
+      }
+
+      it("--trust-origin still skips it", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        save(origin, null);
+
+        const result = await run(["--trust-origin"]);
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain("All 28 checks passed.");
+      });
     });
   });
 
