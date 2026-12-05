@@ -977,15 +977,20 @@ describe("npm run verify asks before sending the admin token to an origin deploy
   });
 
   describe("A6 (control): nothing to ask about", () => {
-    it("no saved origin: --origin is used as before", async () => {
+    // #229: a state file with neither origin nor lastTargets no longer counts as "nothing to ask about"; it is refused.
+    it("a file with no origin and no lastTargets: --origin is refused, not used (#229), and nothing is sent", async () => {
       save(undefined);
-      const origin = await startWorker({ proxyOpen: false });
+      const origin = await startCounting();
 
       const result = await run(["--origin", origin]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(
+        `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`,
+      );
+      expect(result.stdout).not.toContain("Verifying");
       expect(result.stderr).not.toContain("saved by deploy");
+      expect(countedRequests).toEqual([]);
     });
 
     it("no splitmind.local.json at all: --origin is used as before", async () => {
@@ -1349,14 +1354,19 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(result.transcript).toContain("All 28 checks passed.");
     });
 
-    it("no saved origin: no question", async () => {
+    // #229: no origin and no lastTargets in the file now asks (the unvouched question), and "n" is a refusal.
+    it("a file with no origin and no lastTargets: asks the unvouched question; n sends nothing (#229)", async () => {
       save(undefined);
-      const origin = await startWorker({ proxyOpen: false });
+      const origin = await startCounting();
 
       const result = await runTty("n\r", ["--origin", origin]);
 
-      expect(result.transcript).not.toContain("[y/N]");
-      expect(result.transcript).toContain("All 28 checks passed.");
+      expect(result.transcript).toContain(
+        `Send the admin token to ${origin}? splitmind.local.json has no saved origin or targets, so it cannot be checked against deploy's origin. [y/N] `,
+      );
+      expect(result.transcript).not.toContain("All 28 checks passed.");
+      expect(result.status).toBe(2);
+      expect(countedRequests).toEqual([]);
     });
   });
 
@@ -2362,15 +2372,20 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
     });
 
     describe("controls: a file that is readable is not unreadable", () => {
-      it("an object with no origin and --origin: runs, no question", async () => {
+      // #229: an object with neither origin nor lastTargets is readable (not "unreadable") but unvouched: refused.
+      it("an object with no origin and no lastTargets and --origin: not 'unreadable', but refused as unvouched (#229)", async () => {
         writeRaw('{"workerName":"splitmind"}');
-        const origin = await startWorker({ proxyOpen: false });
+        const origin = await startCounting();
 
         const result = await run(["--origin", origin]);
 
-        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.status, result.stdout + result.stderr).toBe(2);
         expect(result.stderr).not.toContain("unreadable");
+        expect(result.stderr).toContain(
+          `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`,
+        );
         expect(result.stdout + result.stderr).not.toContain("[y/N]");
+        expect(countedRequests).toEqual([]);
       });
 
       it("an empty object and no --origin: the usual 'deploy first' message, not 'unreadable'", async () => {
@@ -2590,14 +2605,17 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
       expect(result.stderr).not.toContain("was not among");
     });
 
-    it("no lastTargets field and no saved origin: --origin runs as before (control: only a list holds it)", async () => {
+    // #229: it is the lastTargets refusal that does not apply here (no list to hold --origin against); the file is unvouched instead.
+    it("no lastTargets field and no saved origin: not the lastTargets refusal; refused as unvouched instead (#229)", async () => {
       save(undefined);
-      const origin = await startWorker({ proxyOpen: false });
+      const origin = await startCounting();
 
       const result = await run(["--origin", origin]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.status, result.stdout + result.stderr).toBe(2);
       expect(result.stderr).not.toContain("was not among");
+      expect(result.stderr).toContain(`verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked`);
+      expect(countedRequests).toEqual([]);
     });
 
     it("a lastTargets list but no origin anywhere keeps the 'deploy first' message (control)", async () => {
