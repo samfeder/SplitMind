@@ -2106,6 +2106,12 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
     ["a boolean origin", `{"origin":true,"note":"${LEAK}"}`, "origin is not a string"],
     ["an array origin", `{"origin":["${LEAK}"]}`, "origin is not a string"],
     ["an object origin", `{"origin":{"host":"${LEAK}"}}`, "origin is not a string"],
+    // Round 2: present but not a non-empty string. A saved origin of "" would otherwise be taken for "no saved origin" and
+    // let --origin through unchecked.
+    ["a null origin", '{"origin": null}', "origin is not a string"],
+    ["a false origin", '{"origin": false}', "origin is not a string"],
+    ["a zero origin", '{"origin": 0}', "origin is not a string"],
+    ["an empty-string origin", '{"origin": ""}', "origin is not a string"],
   ];
 
   let dir: string;
@@ -2280,7 +2286,8 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
       const result = await run(["--origin", "http://example.com"], { recorder: true });
 
       expect(result.status, result.stdout + result.stderr).toBe(2);
-      expect(result.stderr).toContain("http://example.com");
+      expect(result.stderr).toContain("verify: --origin http://example.com: use https (plain http only for 127.0.0.1 or [::1])");
+      expect(result.stderr).not.toContain("unreadable");
       noCrash(result.stderr);
       expect(recorded()).toEqual([]);
     });
@@ -2531,6 +2538,25 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
       expect(result.stderr).toContain("verify: https://other.example was not among the last deploy's targets (none);");
       expect(recorded()).toEqual([]);
     });
+
+    for (const [label, value] of [
+      ['the string "x"', "x"],
+      ["[1]", [1]],
+      ["an object", {}],
+    ] as [string, unknown][]) {
+      it(`a lastTargets of ${label} counts as an empty list here too: exit 2, the refusal says none, zero requests`, async () => {
+        save(undefined, value);
+
+        const result = await run(["--origin", "https://other.example"], { recorder: true });
+
+        expect(result.status, result.stdout + result.stderr).toBe(2);
+        expect(result.stderr).toContain(
+          "verify: https://other.example was not among the last deploy's targets (none); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin",
+        );
+        expect(result.stderr).not.toMatch(/TypeError|\n\s+at /);
+        expect(recorded()).toEqual([]);
+      });
+    }
 
     it("the refusal comes before the token step", async () => {
       save(undefined, [WORKERS_DEV]);

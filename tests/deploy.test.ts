@@ -5868,13 +5868,34 @@ describe("origin follow-ups (#219)", { timeout: 30_000 }, () => {
     // `npm test` CI job) there is nothing to compare, so the test is skipped rather than passed.
     const wranglerPackage = join(repo, "vendor/open-connector/node_modules/wrangler/package.json");
 
-    it.skipIf(!existsSync(wranglerPackage))("the wrangler that deploy runs is 4.150.0", () => {
+    // SPLITMIND_REQUIRE_VENDORED_WRANGLER=1 (set on the CI bootstrap step that runs this) turns "not installed" from a skip
+    // into a failure, so the tripwire cannot go quiet where it is meant to run.
+    const required = process.env.SPLITMIND_REQUIRE_VENDORED_WRANGLER === "1";
+
+    it.skipIf(!required && !existsSync(wranglerPackage))("the wrangler that deploy runs is 4.150.0", () => {
+      expect(
+        existsSync(wranglerPackage),
+        "SPLITMIND_REQUIRE_VENDORED_WRANGLER=1 but vendor/open-connector/node_modules/wrangler is missing: run scripts/bootstrap.sh first",
+      ).toBe(true);
       const { version } = JSON.parse(readFileSync(wranglerPackage, "utf8")) as { version: string };
 
       expect(
         version,
         "wrangler changed: re-check that deploy's targets check still matches its output-file targets format, then update this pin",
       ).toBe("4.150.0");
+    });
+  });
+
+  describe("the CI bootstrap step that runs the tripwire requires it", () => {
+    it("sets SPLITMIND_REQUIRE_VENDORED_WRANGLER=1 on the step that runs it", () => {
+      const ci = readFileSync(join(repo, ".github/workflows/ci.yml"), "utf8");
+      const run = ci.indexOf("the wrangler that deploy runs is 4.150.0");
+      expect(run, "a CI step that runs the tripwire").toBeGreaterThan(-1);
+      const start = ci.lastIndexOf("- name:", run);
+      const next = ci.indexOf("- name:", run);
+      const step = ci.slice(start, next === -1 ? undefined : next);
+
+      expect(step).toMatch(/env:\s*\n\s+SPLITMIND_REQUIRE_VENDORED_WRANGLER: ["']?1["']?\s*(\n|$)/);
     });
   });
 

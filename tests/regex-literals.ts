@@ -2,6 +2,15 @@
 // TypeScript 7 ships as a native binary). It skips comments, strings and template text, and decides whether a "/" starts
 // a regex by the token before it. It is for the "the origin predicate is the only origin check" source tests (#213,
 // #219), which must catch any regex literal that mentions http, not only one that starts with ^https?:.
+//
+// Limits (it is a heuristic, not a parser; do not grow it into one):
+// - A regex right after ")" is read as a division: `if (x) /http/.test(y)` is missed.
+// - A regex at the start of a line after a statement with no semicolon (ASI) is read as a division when the last token was
+//   a word, ")" or "]": `x = y\n/http/.test(z)` is missed.
+// - After a postfix `++` or `--` a division "/" is taken for the start of a regex (the last character is "+" or "-"), so
+//   `a++ / b / c` reads "/ b /" as a literal and can report a bogus one.
+// - `new RegExp("https?:")` and other regexes built from strings are not literals and are not seen.
+// The scripts under test are written so these cases do not occur; the scanner's own tests below pin what it does catch.
 
 const BEFORE_REGEX = new Set(["(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
 const KEYWORDS_BEFORE_REGEX = new Set(["return", "typeof", "case", "in", "of", "void", "delete", "throw", "else", "do", "yield", "await"]);
