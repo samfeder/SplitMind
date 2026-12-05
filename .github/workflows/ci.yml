@@ -58,6 +58,10 @@ jobs:
           cache: npm
       - name: Bootstrap from a fresh checkout
         run: scripts/bootstrap.sh
+      - name: Wrangler version matches deploy targets-check pin
+        env:
+          SPLITMIND_REQUIRE_VENDORED_WRANGLER: "1"
+        run: npx vitest run tests/deploy.test.ts -t 'the wrangler that deploy runs is 4.150.0'
       - name: No test fixture dates near expiry
         run: node scripts/check-vendor-dates.ts
       - name: OpenConnector typecheck (patched)
