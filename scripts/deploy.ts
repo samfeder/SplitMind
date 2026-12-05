@@ -217,6 +217,13 @@ function ensureLoggedIn(): void {
     );
   }
   console.log("    Not logged in to Cloudflare: opening a browser to log in (wrangler login)");
+  if (process.env.SSH_CONNECTION || process.env.SSH_TTY) {
+    console.log(
+      "    This looks like an SSH session: wrangler login's browser callback goes to localhost on this machine. If the\n" +
+        "    browser cannot reach it, press Ctrl-C and either set CLOUDFLARE_API_TOKEN or reconnect with\n" +
+        "    ssh -L 8976:localhost:8976 and re-run.",
+    );
+  }
   wrangler(["login"], { interactive: true });
   if (!whoami()) throw new Error("still not logged in to Cloudflare after wrangler login");
 }
@@ -606,8 +613,13 @@ function deploy(extraArgs: string[] = []): DeployRecord | undefined {
   return record;
 }
 
-/** Returns the admin token when this run generated it. */
-function ensureSecrets(): string | undefined {
+/** What ensureSecrets did: the admin token when this run generated it, and whether any secret was put this run. */
+interface SecretsResult {
+  generatedAdminToken: string | undefined;
+  putAny: boolean;
+}
+
+function ensureSecrets(): SecretsResult {
   const present = new Set(
     parseJsonOutput<{ name: string }[]>(
       wrangler(["secret", "list", "--config", "wrangler.local.jsonc", "--format", "json"], { cwd: engine }),
@@ -616,7 +628,7 @@ function ensureSecrets(): string | undefined {
   let missing = requiredSecrets.filter((name) => !present.has(name));
   if (missing.length === 0) {
     console.log("    secrets: all set");
-    return undefined;
+    return { generatedAdminToken: undefined, putAny: false };
   }
   // Check every value first, so a bad one doesn't leave the Worker with only some of its secrets.
   const fromEnv = missing.flatMap((name) => {
@@ -632,7 +644,7 @@ function ensureSecrets(): string | undefined {
     console.log(`    ${name}: set from ${source}`);
   }
   missing = missing.filter((name) => !fromEnv.some((secret) => secret.name === name));
-  if (missing.length === 0) return undefined;
+  if (missing.length === 0) return { generatedAdminToken: undefined, putAny: fromEnv.length > 0 };
   const commands = missing.map((name) => `  (cd vendor/open-connector && npx wrangler secret put ${name} --config wrangler.local.jsonc)`);
   if (!isInteractive()) {
     console.error(
@@ -662,7 +674,19 @@ function ensureSecrets(): string | undefined {
       generatedAdminToken = value;
     }
   }
-  return generatedAdminToken;
+  return { generatedAdminToken, putAny: true };
+}
+
+const DEFAULT_VERIFY_RETRY_MS = 15000;
+
+/**
+ * How long deploy waits before its one verify retry. SPLITMIND_VERIFY_RETRY_MS (a non-negative integer) is honoured
+ * only with the fake wrangler (SPLITMIND_WRANGLER), like the other test seams.
+ */
+export function verifyRetryMs(env: NodeJS.ProcessEnv = process.env): number {
+  const override = env.SPLITMIND_VERIFY_RETRY_MS;
+  if (override && env.SPLITMIND_WRANGLER && /^\d+$/.test(override)) return Number(override);
+  return DEFAULT_VERIFY_RETRY_MS;
 }
 
 /**
@@ -840,7 +864,7 @@ async function main(): Promise<number> {
   }
 
   console.log("==> Secrets");
-  const generatedAdminToken = ensureSecrets();
+  const { generatedAdminToken, putAny: putSecretsThisRun } = ensureSecrets();
 
   console.log("==> Health check");
   if (!(await checkHealth(state.origin))) {
@@ -881,6 +905,17 @@ async function main(): Promise<number> {
     // Imported here, not at the top: verify-deployment.ts imports this file.
     const { verify } = await import("./verify-deployment.ts");
     checks = await verify(state.origin, adminToken);
+    const firstFailures = checks.filter((item) => !item.ok).length;
+    if (firstFailures > 0 && putSecretsThisRun) {
+      // Secrets set a moment ago may still be propagating: show this run, wait, and verify once more.
+      printChecks(checks);
+      const wait = verifyRetryMs();
+      console.log(
+        `    ${firstFailures} check(s) failed right after setting secrets; retrying once in ${wait / 1000}s in case they are still propagating`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      checks = await verify(state.origin, adminToken);
+    }
   } catch (error) {
     const message = (error as Error).message.split(adminToken).join("[redacted]");
     console.error(
@@ -888,9 +923,7 @@ async function main(): Promise<number> {
     );
     return 1;
   }
-  for (const { name, ok, detail } of checks) {
-    console.log(`${ok ? "PASS" : "FAIL"}  ${name}  (${detail})`);
-  }
+  printChecks(checks);
   const failed = checks.filter((item) => !item.ok).length;
   console.log(failed === 0 ? `All ${checks.length} checks passed.` : `${failed} of ${checks.length} checks failed.`);
   if (failed > 0) {
@@ -899,6 +932,12 @@ async function main(): Promise<number> {
   }
   console.log(`==> Deployed. Open ${state.origin} and sign in with the admin token.`);
   return 0;
+}
+
+function printChecks(checks: { name: string; ok: boolean; detail: string }[]): void {
+  for (const { name, ok, detail } of checks) {
+    console.log(`${ok ? "PASS" : "FAIL"}  ${name}  (${detail})`);
+  }
 }
 
 if (import.meta.main) {
