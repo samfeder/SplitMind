@@ -77,14 +77,22 @@ function authRefusal({ status, carried }: AuthStatus): boolean {
   return status === 401 || (carried === "admin" && status === 403);
 }
 
-async function request(
+/** Build `path` against `origin`, refusing any result on another origin (`//host`, `/\\host`, absolute URLs) before fetch. */
+export function sameOriginUrl(path: string, origin: string): URL {
+  const url = new URL(path, origin);
+  const expected = new URL(origin).origin;
+  if (url.origin !== expected) throw new Error(`refusing to send to ${url.origin}: not ${expected}`);
+  return url;
+}
+
+export async function request(
   origin: string,
   method: string,
   path: string,
   token?: string,
   body?: unknown,
 ): Promise<{ status: number; text: string; json: Envelope | undefined; headers: Headers }> {
-  const response = await fetch(new URL(path, origin), {
+  const response = await fetch(sameOriginUrl(path, origin), {
     method,
     headers: {
       ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -104,7 +112,7 @@ async function request(
 
 /** Calls an MCP tool with a runtime token and returns its structured result (the endpoint answers in SSE framing). */
 async function callTool(origin: string, token: string, name: string, args: unknown): Promise<{ status: number; result: Record<string, unknown> | undefined }> {
-  const response = await fetch(new URL("/mcp", origin), {
+  const response = await fetch(sameOriginUrl("/mcp", origin), {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -144,7 +152,7 @@ async function formPost(
   path: string,
   fields: Record<string, string>,
 ): Promise<{ status: number; json: Record<string, unknown> | undefined }> {
-  const response = await fetch(new URL(path, origin), {
+  const response = await fetch(sameOriginUrl(path, origin), {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(fields),
@@ -473,7 +481,7 @@ function readState(path: string): SavedState | { unreadable: string } {
 }
 
 /** No state file is undefined; lstat (not existsSync) so a dangling symlink is unreadable rather than missing. */
-function loadState(path: string): SavedState | { unreadable: string } | undefined {
+export function loadState(path: string): SavedState | { unreadable: string } | undefined {
   try {
     lstatSync(path);
   } catch (error) {
