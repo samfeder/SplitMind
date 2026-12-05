@@ -39,7 +39,6 @@ const secretSources: Record<string, string> = {
   OOMOL_CONNECT_ENCRYPTION_KEY: "SPLITMIND_ENCRYPTION_KEY",
 };
 
-/** An admin token is sent in an Authorization header, so it must be printable ASCII (no spaces or controls). */
 /**
  * Why this string is not an origin the admin token may be sent to, or undefined when it is one. The string must equal
  * what `new URL` reports as its origin, so what is checked is exactly what fetch requests. https always passes; plain
@@ -53,13 +52,18 @@ export function originProblem(origin: string, options: { loopbackHttp: boolean }
     return "not a URL origin";
   }
   const isWeb = url.protocol === "https:" || url.protocol === "http:";
-  if (url.origin !== origin) return isWeb ? `not in canonical form; use ${url.origin}` : "not a URL origin";
+  if (url.origin !== origin) {
+    if (!isWeb) return "not a URL origin";
+    // Never point at an origin this same call would refuse: report why that one is refused instead.
+    return originProblem(url.origin, options) ?? `not in canonical form; use ${url.origin}`;
+  }
   if (url.protocol === "https:") return undefined;
   if (url.protocol !== "http:") return "use https";
   if (!options.loopbackHttp) return "use https";
   return ["127.0.0.1", "[::1]"].includes(url.hostname) ? undefined : "use https (plain http only for 127.0.0.1 or [::1])";
 }
 
+/** An admin token is sent in an Authorization header, so it must be printable ASCII (no spaces or controls). */
 export function tokenCharsProblem(value: string): string | undefined {
   return /^[\x21-\x7e]+$/.test(value) ? undefined : "must be printable ASCII with no spaces or control characters";
 }
@@ -169,7 +173,7 @@ export function workersDevOrigin(record: DeployRecord): string | undefined {
   return record.targets.find((target) => {
     try {
       const url = new URL(target);
-      return url.protocol === "https:" && url.origin === target && /^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname);
+      return url.protocol === "https:" && url.origin === target && url.port === "" && /^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname);
     } catch {
       return false;
     }
@@ -204,7 +208,7 @@ export function bootstrapCommand(env: NodeJS.ProcessEnv = process.env): string[]
  */
 function bootstrapEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = { ...env, PATH: [dirname(process.execPath), env.PATH].filter(Boolean).join(delimiter) };
-  for (const name of [...Object.values(secretSources), "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CF_API_TOKEN", "CF_API_KEY", "CF_EMAIL"]) delete child[name];
+  for (const name of [...Object.values(secretSources), "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CF_API_TOKEN", "CF_API_KEY", "CF_EMAIL", "CLOUDFLARE_API_USER_SERVICE_KEY", "CLOUDFLARE_ACCESS_CLIENT_ID", "CLOUDFLARE_ACCESS_CLIENT_SECRET", "WRANGLER_CF_AUTHORIZATION_TOKEN", "WRANGLER_BASIN_SQL_AUTH_TOKEN"]) delete child[name];
   return child;
 }
 
