@@ -308,6 +308,11 @@ function findOrCreateKv(title: string): string {
 
 // --- steps ----------------------------------------------------------------------------------------------------------
 
+/** A saved list of strings; anything else (missing, null, a string, a list with a non-string) is the empty list. */
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? (value as string[]) : [];
+}
+
 function readState(): DeployState | undefined {
   return existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as DeployState) : undefined;
 }
@@ -804,6 +809,9 @@ async function main(): Promise<number> {
     },
     ...(values.origin ? { origin: values.origin } : saved?.origin ? { origin: saved.origin } : {}),
   };
+  // The saved targets describe the saved origin only. A new origin starts with none, so a run that fails before a
+  // deploy finishes leaves a state `npm run verify` will ask about.
+  state.lastTargets = state.origin && state.origin === saved?.origin ? stringList(saved.lastTargets) : [];
   writeState(state);
   render(state);
 
@@ -857,10 +865,8 @@ async function main(): Promise<number> {
     console.error(
       `deploy: not running verify: ${state.origin} is not among this deploy's targets (${targets.join(", ") || "none reported"})`,
     );
-    // Not a bare `npm run verify`: that would offer the token to the origin refused above.
-    const reported = lastRecord && workersDevOrigin(lastRecord);
     console.log(
-      `==> Deployed. To check it, run npm run verify -- --origin ${reported ?? "https://<the host your Worker answers on>"}`,
+      `==> Deployed, but verify did not run. If ${state.origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`,
     );
     return 0;
   }

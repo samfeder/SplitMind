@@ -430,7 +430,7 @@ async function main(): Promise<number> {
   const { values } = parseArgs({ options: { origin: { type: "string" }, "trust-origin": { type: "boolean" } } });
   const statePath = join(root, "splitmind.local.json");
   const savedState = existsSync(statePath)
-    ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string; lastTargets?: string[] })
+    ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string; lastTargets?: unknown })
     : undefined;
   const saved = savedState?.origin?.replace(/\/$/, "");
   const origin = values.origin ?? saved;
@@ -440,15 +440,21 @@ async function main(): Promise<number> {
   }
 
   // The admin token goes to whatever origin this run names, so an origin that is not this deploy's needs a yes first.
-  // Either the origin was typed and differs from the saved one, or the saved one is not among the last deploy's targets.
+  const bare = (url: string) => url.replace(/\/$/, "");
   if (!values["trust-origin"]) {
-    const lastTargets = savedState?.lastTargets;
+    // Present but not a list of strings counts as an empty list; only an absent field means state from an older deploy.
+    const reported = savedState?.lastTargets;
+    const lastTargets =
+      reported === undefined ? undefined : Array.isArray(reported) && reported.every((item) => typeof item === "string") ? (reported as string[]) : [];
+    const isTarget = lastTargets?.some((target) => bare(target) === bare(origin)) ?? false;
     let refusal: string | undefined;
     let question: string | undefined;
-    if (originMismatch(values.origin, saved)) {
+    if (isTarget) {
+      // The last deploy reported it as one of its targets: nothing to ask, even if it is not the saved origin.
+    } else if (originMismatch(values.origin, saved)) {
       refusal = `verify: --origin ${origin} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
       question = `Send the admin token to ${origin}? It is not the origin saved by deploy (${saved}). [y/N] `;
-    } else if (!values.origin && saved && lastTargets && !lastTargets.some((target) => target.replace(/\/$/, "") === saved)) {
+    } else if (lastTargets && saved === bare(origin)) {
       const listed = lastTargets.join(", ") || "none";
       refusal = `verify: ${origin} was not among the last deploy's targets (${listed}); pass --origin <host> or --trust-origin`;
       question = `Send the admin token to ${origin}? The last deploy did not report it as one of its targets (${listed}). [y/N] `;
