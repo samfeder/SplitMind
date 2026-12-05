@@ -39,7 +39,8 @@ OpenConnector release, applies `patches/`, and installs dependencies. It then op
 Cloudflare (`wrangler login`) if wrangler is not logged in yet. Later runs skip both. To do either by hand, run
 `scripts/bootstrap.sh` or `(cd vendor/open-connector && npx wrangler login)` yourself; check the login with
 `(cd vendor/open-connector && npx wrangler whoami)`. Without a terminal (CI), set `CLOUDFLARE_API_TOKEN` instead of
-logging in.
+logging in. On a headless machine over SSH, the login's browser callback cannot reach your browser: set
+`CLOUDFLARE_API_TOKEN`, or forward port 8976 (`ssh -L 8976:localhost:8976`) and re-run.
 
 To use another Worker name (for example a throwaway test), pass `-- --name <worker-name>`. To serve on a custom
 domain you have already routed to the Worker, pass `-- --origin https://<your-domain>`.
