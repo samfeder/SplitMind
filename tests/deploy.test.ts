@@ -8,11 +8,13 @@ import {
   bootstrapCommand,
   dirtyTreeMessage,
   isInteractive,
+  originProblem,
   redact,
   secretProblem,
   staleDependencies,
   staleDependenciesMessage,
   verifyRetryMs,
+  workersDevOrigin,
 } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
@@ -977,7 +979,8 @@ describe("scripts/deploy.ts", { timeout: 30_000 }, () => {
     const result = deploy("--origin", "https://connector.example.com/mcp");
 
     expect(result.status).toBe(2);
-    expect(result.stderr).toContain("--origin must be https://host with no path or trailing slash");
+    // #213: the shared predicate names the problem and the canonical form (it was a bespoke regex message before).
+    expect(result.stderr).toContain("deploy: --origin https://connector.example.com/mcp: not in canonical form; use https://connector.example.com");
     expect(existsSync(join(checkout, "splitmind.local.json"))).toBe(false);
     expect(readAccount().calls).toEqual([]);
   });
@@ -3069,7 +3072,7 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
 
         expect(result.status, result.stderr).toBe(0);
         expect(result.stdout).toContain("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
-        expect(result.stderr).toContain("deploy: not running verify against a non-https origin");
+        expect(result.stderr).toContain("deploy: not running verify against http://splitmind.fake.example: use https");
         expect(result.stdout).not.toContain("==> Verify");
         expect(verifyRequests()).toEqual([]);
         expect(requests().every((request) => request.auth === "")).toBe(true);
@@ -3082,7 +3085,7 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
         const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
 
         expect(result.status, result.stderr).toBe(0);
-        expect(result.stderr).toContain("deploy: not running verify against a non-https origin");
+        expect(result.stderr).toContain("deploy: not running verify against http://splitmind.fake.example: use https");
         expect(verifyRequests()).toEqual([]);
         expect(requests().every((request) => request.auth === "")).toBe(true);
         expectNoToken(result.stdout, result.stderr);
@@ -3116,6 +3119,10 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
             'if [ -n "${CLOUDFLARE_API_TOKEN+x}" ]; then echo "CLOUDFLARE_API_TOKEN=set" >> "$FAKE_ENV_LOG"; else echo "CLOUDFLARE_API_TOKEN=unset" >> "$FAKE_ENV_LOG"; fi',
             'if [ -n "${CLOUDFLARE_API_KEY+x}" ]; then echo "CLOUDFLARE_API_KEY=set" >> "$FAKE_ENV_LOG"; else echo "CLOUDFLARE_API_KEY=unset" >> "$FAKE_ENV_LOG"; fi',
             'if [ -n "${CLOUDFLARE_EMAIL+x}" ]; then echo "CLOUDFLARE_EMAIL=set" >> "$FAKE_ENV_LOG"; else echo "CLOUDFLARE_EMAIL=unset" >> "$FAKE_ENV_LOG"; fi',
+            'if [ -n "${CF_API_TOKEN+x}" ]; then echo "CF_API_TOKEN=set" >> "$FAKE_ENV_LOG"; else echo "CF_API_TOKEN=unset" >> "$FAKE_ENV_LOG"; fi',
+            'if [ -n "${CF_API_KEY+x}" ]; then echo "CF_API_KEY=set" >> "$FAKE_ENV_LOG"; else echo "CF_API_KEY=unset" >> "$FAKE_ENV_LOG"; fi',
+            'if [ -n "${CF_EMAIL+x}" ]; then echo "CF_EMAIL=set" >> "$FAKE_ENV_LOG"; else echo "CF_EMAIL=unset" >> "$FAKE_ENV_LOG"; fi',
+            'for name in CLOUDFLARE_API_USER_SERVICE_KEY CLOUDFLARE_ACCESS_CLIENT_ID CLOUDFLARE_ACCESS_CLIENT_SECRET WRANGLER_CF_AUTHORIZATION_TOKEN WRANGLER_BASIN_SQL_AUTH_TOKEN; do if [ -n "$(printenv "$name")" ]; then echo "$name=set" >> "$FAKE_ENV_LOG"; else echo "$name=unset" >> "$FAKE_ENV_LOG"; fi; done',
             'exec "$FAKE_INNER_BOOTSTRAP"',
             "",
           ].join("\n"),
@@ -3176,6 +3183,49 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
         expect(seen()).toEqual(expect.arrayContaining(["CLOUDFLARE_API_KEY=unset", "CLOUDFLARE_EMAIL=unset"]));
         expect(seen()).not.toContain("CLOUDFLARE_API_KEY=set");
         expect(seen()).not.toContain("CLOUDFLARE_EMAIL=set");
+      });
+
+      it("every other credential name wrangler reads is not passed down either (#213 R4)", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+        const names = [
+          "CLOUDFLARE_API_USER_SERVICE_KEY",
+          "CLOUDFLARE_ACCESS_CLIENT_ID",
+          "CLOUDFLARE_ACCESS_CLIENT_SECRET",
+          "WRANGLER_CF_AUTHORIZATION_TOKEN",
+          "WRANGLER_BASIN_SQL_AUTH_TOKEN",
+        ];
+
+        const result = run({
+          ...INTERACTIVE,
+          ...recordingBootstrap(),
+          ...Object.fromEntries(names.map((name) => [name, `fake-${name.toLowerCase()}-for-the-test`])),
+        });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(bootstrapRuns()).toHaveLength(1);
+        expect(seen()).toEqual(expect.arrayContaining(names.map((name) => `${name}=unset`)));
+        for (const name of names) expect(seen(), name).not.toContain(`${name}=set`);
+        for (const name of names) expect(result.stdout + result.stderr).not.toContain(`fake-${name.toLowerCase()}-for-the-test`);
+      });
+
+      it("the deprecated wrangler aliases CF_API_TOKEN, CF_API_KEY and CF_EMAIL are not passed down either (#213)", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+
+        const result = run({
+          ...INTERACTIVE,
+          ...recordingBootstrap(),
+          CF_API_TOKEN: "fake-cf-api-token-alias-for-the-test",
+          CF_API_KEY: "fake-cf-global-api-key-alias-for-the-test",
+          CF_EMAIL: "someone@example.invalid",
+        });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(bootstrapRuns()).toHaveLength(1);
+        expect(seen()).toEqual(expect.arrayContaining(["CF_API_TOKEN=unset", "CF_API_KEY=unset", "CF_EMAIL=unset"]));
+        for (const name of ["CF_API_TOKEN", "CF_API_KEY", "CF_EMAIL"]) expect(seen()).not.toContain(`${name}=set`);
+        // The names the earlier tests cover are still dropped, and the values never appear in deploy's output.
+        expect(result.stdout + result.stderr).not.toContain("fake-cf-api-token-alias-for-the-test");
+        expect(result.stdout + result.stderr).not.toContain("fake-cf-global-api-key-alias-for-the-test");
       });
 
       it("other variables still reach bootstrap (the fake's own FAKE_* settings work)", () => {
@@ -3665,7 +3715,7 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       const result = run({ ...INTERACTIVE });
 
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stderr).toContain("deploy: not running verify against a non-https origin");
+      expect(result.stderr).toContain("deploy: not running verify against http://typo.example: use https");
       expect(result.stderr).not.toContain(NOT_AMONG);
       expect(result.stdout).toContain(RUN_LINE);
       expect(requests().filter((request) => request.auth !== "")).toEqual([]);
@@ -5305,6 +5355,447 @@ describe("wider redaction and signal names (#215)", { timeout: 30_000 }, () => {
       expect(docblock).toMatch(/spawn error/i);
       expect(docblock).toMatch(/redact/i);
       expect(docblock).toMatch(/non-zero/i);
+    });
+  });
+});
+
+// #213: deploy and verify share ONE origin predicate, `originProblem` in scripts/deploy.ts. It returns undefined for an
+// acceptable origin and a short problem text otherwise. An origin is acceptable when `new URL(origin).origin` is the string
+// itself (so lower-case host, no default port, no path, query, hash or userinfo, no characters URL parsing would strip,
+// punycode host) and the scheme is https, or, only where the caller allows it, http to 127.0.0.1 or [::1].
+describe("originProblem: the one origin predicate (#213)", () => {
+  const LOOPBACK_ONLY = "use https (plain http only for 127.0.0.1 or [::1])";
+  const canonical = (origin: string) => `not in canonical form; use ${origin}`;
+  const NOT_AN_ORIGIN = "not a URL origin";
+  const U = undefined;
+
+  // [input, problem with { loopbackHttp: false }, problem with { loopbackHttp: true }]
+  const table: [string, string | undefined, string | undefined][] = [
+    // acceptable over https, whatever the host looks like
+    ["https://b.example", U, U],
+    ["https://b.example:8443", U, U],
+    ["https://sub.b.example", U, U],
+    ["https://xn--bcher-kva.example", U, U],
+    ["https://localhost", U, U],
+    ["https://localhost:8443", U, U],
+    ["https://127.0.0.1", U, U],
+    ["https://[::1]:8443", U, U],
+    // plain http: the loopback IPs, and only when the caller allows it
+    ["http://127.0.0.1", "use https", U],
+    ["http://127.0.0.1:8787", "use https", U],
+    ["http://[::1]", "use https", U],
+    ["http://[::1]:8787", "use https", U],
+    ["http://localhost", "use https", LOOPBACK_ONLY],
+    ["http://localhost:8787", "use https", LOOPBACK_ONLY],
+    ["http://127.0.0.2", "use https", LOOPBACK_ONLY],
+    ["http://0.0.0.0", "use https", LOOPBACK_ONLY],
+    ["http://example.com", "use https", LOOPBACK_ONLY],
+    ["http://example.com:8080", "use https", LOOPBACK_ONLY],
+    ["http://127.0.0.1.example.invalid", "use https", LOOPBACK_ONLY],
+    ["http://localhostx", "use https", LOOPBACK_ONLY],
+    ["http://10.0.0.5", "use https", LOOPBACK_ONLY],
+    // another scheme that is a real origin
+    ["ftp://b.example", "use https", "use https"],
+    ["ws://b.example", "use https", "use https"],
+    ["wss://b.example", "use https", "use https"],
+    // an origin that parses but is not written the way `new URL` writes it: the canonical form is named
+    ["https://a@b.example", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://user:secret@b.example", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example?x", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example#x", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example\\x", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://B.example", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example:443", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example/", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example:8443/", canonical("https://b.example:8443"), canonical("https://b.example:8443")],
+    ["https://b.example/mcp", canonical("https://b.example"), canonical("https://b.example")],
+    ["HTTPS://b.example", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example\n", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example\r\n", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.example\u0001", canonical("https://b.example"), canonical("https://b.example")],
+    ["\thttps://b.example", canonical("https://b.example"), canonical("https://b.example")],
+    [" https://b.example", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://b.\texample", canonical("https://b.example"), canonical("https://b.example")],
+    ["https://bücher.example", canonical("https://xn--bcher-kva.example"), canonical("https://xn--bcher-kva.example")],
+    // R1 (round 2): when the canonical form would itself be refused, the hint would point at a refused origin, so the
+    // scheme problem is given instead. http://127.0.0.1 is refused with loopbackHttp false and accepted with it true.
+    ["http://127.0.0.1:80", "use https", canonical("http://127.0.0.1")],
+    ["http://127.0.0.1/", "use https", canonical("http://127.0.0.1")],
+    ["http://2130706433", "use https", canonical("http://127.0.0.1")],
+    ["http://127.1", "use https", canonical("http://127.0.0.1")],
+    ["http://[0:0:0:0:0:0:0:1]", "use https", canonical("http://[::1]")],
+    ["http://user:pw@127.0.0.1:8787", "use https", canonical("http://127.0.0.1:8787")],
+    ["http://HTTP-ONLY.example", "use https", LOOPBACK_ONLY],
+    ["http://Example.com", "use https", LOOPBACK_ONLY],
+    ["http://LOCALHOST", "use https", LOOPBACK_ONLY],
+    ["http://localhost@example.invalid", "use https", LOOPBACK_ONLY],
+    ["http://127.0.0.1@example.invalid", "use https", LOOPBACK_ONLY],
+    ["http://[::ffff:127.0.0.1]", "use https", LOOPBACK_ONLY],
+    ["http://[::ffff:127.0.0.1]:8787", "use https", LOOPBACK_ONLY],
+    // canonical-form hints are only for http(s) origins; any other parsed origin is just not an origin we take
+    ["ftp://B.example", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["ws://B.example", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    // not an origin at all
+    ["", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["b.example", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["//b.example", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["/path", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["https://", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["not a url", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["https://b.exa mple", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["file:///etc/passwd", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["data:text/plain,x", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+    ["javascript:alert(1)", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
+  ];
+
+  for (const [origin, strict, loopback] of table) {
+    it(`${JSON.stringify(origin)}: ${strict ?? "accepted"} / ${loopback ?? "accepted"} (loopbackHttp false / true)`, () => {
+      expect(originProblem(origin, { loopbackHttp: false })).toBe(strict);
+      expect(originProblem(origin, { loopbackHttp: true })).toBe(loopback);
+    });
+  }
+
+  it("a blob: URL wrapping an https origin is never accepted, in either mode", () => {
+    for (const loopbackHttp of [false, true]) {
+      const problem = originProblem("blob:https://b.example", { loopbackHttp });
+      expect(problem, `loopbackHttp ${loopbackHttp}`).toEqual(expect.any(String));
+      expect(problem).not.toBe("");
+    }
+  });
+
+  it("the problem text never repeats the userinfo, path, query or hash it was given", () => {
+    for (const loopbackHttp of [false, true]) {
+      const problem = originProblem("https://user:secret@b.example/private/path?token=abc#frag", { loopbackHttp })!;
+
+      expect(problem).toBe("not in canonical form; use https://b.example");
+      expect(problem).not.toMatch(/user|secret|private|path|token|abc|frag/);
+    }
+  });
+
+  it("a problem is one short line", () => {
+    for (const [origin] of table) {
+      for (const loopbackHttp of [false, true]) {
+        const problem = originProblem(origin, { loopbackHttp });
+        if (problem !== undefined) {
+          expect(problem.length, JSON.stringify(origin)).toBeLessThan(120);
+          expect(problem, JSON.stringify(origin)).not.toMatch(/[\r\n]/);
+        }
+      }
+    }
+  });
+
+  it("a canonical-form hint never points at an origin the same call would refuse (R1)", () => {
+    const inputs = [...table.map(([origin]) => origin), "http://Example.com", "http://127.0.0.1/x", "HTTP://127.0.0.1", "http://[::ffff:127.0.0.1]"];
+    let hints = 0;
+    for (const origin of inputs) {
+      for (const loopbackHttp of [false, true]) {
+        const problem = originProblem(origin, { loopbackHttp });
+        const hint = problem?.match(/^not in canonical form; use (.+)$/)?.[1];
+        if (hint === undefined) continue;
+        hints++;
+        expect(originProblem(hint, { loopbackHttp }), `${JSON.stringify(origin)} loopbackHttp=${loopbackHttp} suggests ${hint}`).toBeUndefined();
+      }
+    }
+    expect(hints).toBeGreaterThan(20);
+  });
+
+  it("agrees with a hand-written oracle on every combination of scheme, userinfo, host, port and suffix", () => {
+    // The oracle works on the pieces, never parses anything, and so does not share the predicate's way of deciding.
+    const schemes = ["https", "http", "HTTPS", "ftp"];
+    const userinfos = ["", "u@"];
+    const hosts = ["b.example", "B.example", "127.0.0.1", "[::1]", "localhost", "127.0.0.2", "bücher.example", "xn--bcher-kva.example"];
+    const ports = ["", ":443", ":80", ":8787"];
+    const suffixes = ["", "/", "/p", "?q", "#f", "\n", " "];
+    const defaultPort: Record<string, string> = { https: ":443", http: ":80" };
+    const loopbackHosts = ["127.0.0.1", "[::1]"];
+    let checked = 0;
+
+    for (const scheme of schemes) {
+      for (const userinfo of userinfos) {
+        for (const host of hosts) {
+          for (const port of ports) {
+            for (const suffix of suffixes) {
+              const origin = `${scheme}://${userinfo}${host}${port}${suffix}`;
+              const written =
+                userinfo === "" &&
+                suffix === "" &&
+                (scheme === "https" || scheme === "http") &&
+                !/[A-Z]/.test(host) &&
+                [...host].every((char) => char.charCodeAt(0) < 128) &&
+                port !== defaultPort[scheme];
+              for (const loopbackHttp of [false, true]) {
+                const expected = written && (scheme === "https" || (loopbackHttp && loopbackHosts.includes(host)));
+                const problem = originProblem(origin, { loopbackHttp });
+                expect(problem === undefined, `${JSON.stringify(origin)} loopbackHttp=${loopbackHttp}: ${problem}`).toBe(expected);
+                if (problem !== undefined) expect(problem.length).toBeGreaterThan(0);
+                // R1: a canonical-form hint is only given when the hinted origin is itself acceptable here.
+                const hint = problem?.match(/^not in canonical form; use (.+)$/)?.[1];
+                if (hint !== undefined) expect(originProblem(hint, { loopbackHttp }), `${JSON.stringify(origin)} -> ${hint}`).toBeUndefined();
+                checked++;
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBe(schemes.length * userinfos.length * hosts.length * ports.length * suffixes.length * 2);
+  });
+
+  it("is the only origin check: deploy.ts and verify-deployment.ts carry no origin regex of their own", () => {
+    for (const file of ["scripts/deploy.ts", "scripts/verify-deployment.ts"]) {
+      const text = readFileSync(join(repo, file), "utf8");
+
+      expect(text, file).not.toMatch(/\^https\??:/);
+      expect(text, file).not.toContain("must be https://host with no path");
+    }
+  });
+});
+
+describe("workersDevOrigin picks only a plain https workers.dev origin (#213 R2)", () => {
+  const pick = (...targets: string[]) => workersDevOrigin({ targets });
+
+  it("takes https://<worker>.<subdomain>.workers.dev", () => {
+    expect(pick("https://a.b.workers.dev")).toBe("https://a.b.workers.dev");
+    expect(pick("https://splitmind.fake-subdomain.workers.dev")).toBe("https://splitmind.fake-subdomain.workers.dev");
+    expect(pick("https://a1-x.b-2.workers.dev")).toBe("https://a1-x.b-2.workers.dev");
+  });
+
+  const refused = [
+    "https://a.b.workers.dev:8443",
+    "https://a.b.workers.dev:443",
+    "http://a.b.workers.dev",
+    "http://a.b.workers.dev:8787",
+    "https://a.b.workers.dev/x",
+    "https://a.b.workers.dev/",
+    "https://a.b.workers.dev?x",
+    "https://a.b.workers.dev#x",
+    "https://u@a.b.workers.dev",
+    "https://A.b.workers.dev",
+    "https://b.workers.dev",
+    "https://a.b.c.workers.dev",
+    "https://a.b.workers.dev.evil.example",
+    "https://a.b.workers.devx",
+    "https://workers.dev",
+    "https://a_b.c.workers.dev",
+    "not a url",
+    "",
+  ];
+  for (const target of refused) {
+    it(`refuses ${JSON.stringify(target)}`, () => {
+      expect(pick(target)).toBeUndefined();
+    });
+  }
+
+  it("skips a refused target and returns the first acceptable one, in order", () => {
+    expect(pick("https://a.b.workers.dev:8443", "http://a.b.workers.dev", "https://c.d.workers.dev", "https://e.f.workers.dev")).toBe("https://c.d.workers.dev");
+    expect(pick("https://custom.example", "https://a.b.workers.dev")).toBe("https://a.b.workers.dev");
+  });
+
+  it("has nothing to return for no targets", () => {
+    expect(pick()).toBeUndefined();
+  });
+});
+
+describe("deploy checks its origins with the shared predicate (#213)", { timeout: 30_000 }, () => {
+  const WORKERS_DEV = "https://splitmind.fake-subdomain.workers.dev";
+  const RUN_LINE = "==> Deployed. Run npm run verify to check it (it asks for the admin token).";
+  const NOT_AMONG = "is not among this deploy's targets";
+  const hostOf = (origin: string) => new URL(origin).host;
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+  let stub: string;
+  let verifyLog: string;
+  beforeEach(() => {
+    stub = join(dir, "worker-stub.mjs");
+    verifyLog = join(dir, "verify-requests.ndjson");
+    writeFileSync(stub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}, ...args: string[]) {
+    return deployWith({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
+  }
+
+  function requests(): { method: string; host: string; path: string; auth: string }[] {
+    return existsSync(verifyLog)
+      ? readFileSync(verifyLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; host: string; path: string; auth: string })
+      : [];
+  }
+
+  /** A state file that already has an origin, written straight to disk: it never went through the --origin check. */
+  function saveOrigin(origin: string): void {
+    writeFileSync(
+      join(checkout, "splitmind.local.json"),
+      JSON.stringify({
+        workerName: "splitmind",
+        d1: { name: "splitmind-db", id: "d1-id-0" },
+        kv: {
+          transit: { title: "splitmind-transit-files", id: "kv-id-0" },
+          oauth: { title: "splitmind-oauth", id: "kv-id-1" },
+        },
+        origin,
+      }),
+    );
+  }
+
+  const envToken = { SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey };
+
+  describe("A1: --origin goes through the predicate (https only), before anything touches the account", () => {
+    const flagged: [string, string][] = [
+      ["https://a@b.example", "not in canonical form; use https://b.example"],
+      ["https://user:secret@b.example", "not in canonical form; use https://b.example"],
+      ["https://b.example?x", "not in canonical form; use https://b.example"],
+      ["https://b.example#x", "not in canonical form; use https://b.example"],
+      ["https://b.example\\x", "not in canonical form; use https://b.example"],
+      ["https://B.example", "not in canonical form; use https://b.example"],
+      ["https://b.example:443", "not in canonical form; use https://b.example"],
+      ["https://b.example/", "not in canonical form; use https://b.example"],
+      ["https://b.example/mcp", "not in canonical form; use https://b.example"],
+      ["HTTPS://b.example", "not in canonical form; use https://b.example"],
+      ["http://127.0.0.1:8787", "use https"],
+      ["http://127.0.0.1:80", "use https"],
+      ["http://Example.com", "use https"],
+      ["http://[::1]:8787", "use https"],
+      ["http://localhost", "use https"],
+      ["http://b.example", "use https"],
+      ["ftp://b.example", "use https"],
+      ["b.example", "not a URL origin"],
+      ["not a url", "not a URL origin"],
+      ["", "not a URL origin"],
+    ];
+
+    for (const [origin, problem] of flagged) {
+      it(`--origin ${JSON.stringify(origin)}: exit 2, the pinned line, no wrangler call, nothing saved, nothing fetched`, () => {
+        const result = run({ ...INTERACTIVE, ...envToken }, "--origin", origin);
+
+        expect(result.status, result.stdout + result.stderr).toBe(2);
+        expect(result.stderr).toContain(`deploy: --origin ${origin}: ${problem}`);
+        expect(readAccount().calls).toEqual([]);
+        expect(existsSync(join(checkout, "splitmind.local.json"))).toBe(false);
+        expect(requests()).toEqual([]);
+        expect(result.stdout).not.toContain("==> Verify");
+        expect(result.stdout + result.stderr).not.toContain(adminToken);
+      });
+    }
+
+    it("the old regex message is gone", () => {
+      const result = run({}, "--origin", "https://b.example?x");
+
+      expect(result.stderr).not.toContain("must be https://host");
+    });
+
+    it("an origin in canonical form is accepted and verified when the deploy reports it (control)", () => {
+      const origin = "https://b.example:8443";
+
+      const result = run({ ...envToken, FAKE_DEPLOY_TARGETS: JSON.stringify([origin]) }, "--origin", origin);
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).not.toContain("--origin");
+      expect(result.stdout).toContain("==> Verify");
+      expect(result.stdout).toMatch(/^All \d+ checks passed\.$/m);
+      const created = requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      expect(created).toHaveLength(1);
+      expect(created[0]!.host).toBe(hostOf(origin));
+      expect(created[0]!.auth).toBe(sha(`Bearer ${adminToken}`));
+    });
+
+    it("the same refusal holds for a dry run and a render-only run: the flag is checked first", () => {
+      for (const flag of ["--dry-run", "--render-only"]) {
+        const result = run({ ...INTERACTIVE }, flag, "--origin", "https://B.example");
+
+        expect(result.status, flag).toBe(2);
+        expect(result.stderr, flag).toContain("deploy: --origin https://B.example: not in canonical form; use https://b.example");
+        expect(readAccount().calls, flag).toEqual([]);
+      }
+    });
+  });
+
+  describe("A2: a saved origin that the flag check never saw is skipped before the verify step", () => {
+    // Only origins made of characters the config renderer allows (letters, digits, _ . : / -) get this far: a saved origin
+    // with userinfo, a query or a hash stops earlier, at the renderer's own check (see the last test of this block).
+    const saved: [string, string][] = [
+      ["https://B.example", "not in canonical form; use https://b.example"],
+      ["https://b.example:443", "not in canonical form; use https://b.example"],
+      ["http://127.0.0.1:8787", "use https"],
+      ["http://splitmind.fake.example", "use https"],
+    ];
+
+    for (const [origin, problem] of saved) {
+      it(`saved ${origin}, generated token: verify skipped with the new line, no token-carrying request, exit 0`, () => {
+        saveOrigin(origin);
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stderr).toContain(`deploy: not running verify against ${origin}: ${problem}`);
+        expect(result.stderr).not.toContain("non-https origin");
+        expect(result.stdout).toContain(RUN_LINE);
+        expect(result.stdout).not.toContain("==> Verify");
+        expect(result.stdout).not.toContain("==> Deployed. Open");
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+        expect(requests().filter((request) => request.path !== "/health")).toEqual([]);
+      });
+
+      it(`saved ${origin}, token from the environment: the same skip, and the token is printed nowhere`, () => {
+        saveOrigin(origin);
+
+        const result = run({ ...envToken });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stderr).toContain(`deploy: not running verify against ${origin}: ${problem}`);
+        expect(result.stdout).toContain(RUN_LINE);
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+        expect(result.stdout + result.stderr).not.toContain(adminToken);
+        expect(result.stdout + result.stderr).not.toContain(encryptionKey);
+      });
+    }
+
+    it("the predicate decides before the targets check: a bad-form origin that is also not a target gets the origin problem only", () => {
+      saveOrigin("https://B.example");
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toContain("deploy: not running verify against https://B.example: not in canonical form; use https://b.example");
+      expect(result.stderr).not.toContain(NOT_AMONG);
+      expect(result.stdout).not.toContain("verify did not run");
+    });
+
+    it("a saved origin with userinfo, a query or a hash never gets a token-carrying request (the renderer stops it first)", () => {
+      for (const origin of ["https://a@b.example", "https://b.example?x", "https://b.example#x"]) {
+        saveOrigin(origin);
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, origin).not.toBe(0);
+        expect(result.stdout, origin).not.toContain("==> Verify");
+        expect(result.stdout, origin).not.toContain("==> Deployed. Open");
+        expect(requests().filter((request) => request.auth !== ""), origin).toEqual([]);
+      }
+    });
+
+    it("a failing health check still stops the run first, before the origin problem is mentioned", () => {
+      saveOrigin("https://B.example");
+
+      const result = run({ ...INTERACTIVE, FAKE_HEALTH_DOWN: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('deploy: /health did not return {"ok":true}');
+      expect(result.stderr).not.toContain("not running verify against");
+      expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    it("a canonical saved origin that the deploy reported verifies as before (control)", () => {
+      saveOrigin("https://b.example:8443");
+
+      const result = run({ ...INTERACTIVE, FAKE_DEPLOY_TARGETS: JSON.stringify(["https://b.example:8443", WORKERS_DEV]) });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("==> Verify");
+      expect(result.stderr).not.toContain("not running verify");
+      expect(requests().some((request) => request.method === "POST" && request.path === "/api/runtime-tokens" && request.host === "b.example:8443")).toBe(true);
     });
   });
 });
