@@ -906,7 +906,9 @@ async function main(): Promise<number> {
     const { verify } = await import("./verify-deployment.ts");
     checks = await verify(state.origin, adminToken);
     const firstFailures = checks.filter((item) => !item.ok).length;
-    if (firstFailures > 0 && putSecretsThisRun) {
+    // A failed delete leaves a temporary runtime token behind; a second run would leave another, so it is not retried.
+    const leftToken = checks.some((item) => !item.ok && item.name === "temporary runtime token deleted");
+    if (firstFailures > 0 && putSecretsThisRun && !leftToken) {
       // Secrets set a moment ago may still be propagating: show this run, wait, and verify once more.
       printChecks(checks);
       const wait = verifyRetryMs();
