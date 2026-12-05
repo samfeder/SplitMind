@@ -16,6 +16,7 @@ import {
   workersDevOrigin,
 } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
+import { httpRegexLiterals, regexLiterals } from "./regex-literals.ts";
 
 // Runs the real scripts/deploy.ts in a throwaway checkout. Cloudflare is replaced by a stand-in `wrangler` that
 // keeps a fake account in a JSON file, and the engine by a stand-in whose build steps write a tiny catalog.
@@ -3030,7 +3031,11 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
         const result = run({ ...INTERACTIVE });
 
         expect(result.status, result.stderr).toBe(0);
-        expect(result.stdout).toContain("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+        // #219: the problem line names the origin and says what to run; it no longer says to run npm run verify.
+        expect(result.stdout).toContain(
+          "==> Deployed, but verify cannot run against http://splitmind.fake.example; re-run npm run deploy -- --origin <an https origin>.",
+        );
+        expect(result.stdout).not.toContain("Run npm run verify to check it");
         expect(result.stderr).toContain("deploy: not running verify against http://splitmind.fake.example: use https");
         expect(result.stdout).not.toContain("==> Verify");
         expect(verifyRequests()).toEqual([]);
@@ -3465,6 +3470,8 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
   // Round 3 (R8): the line deploy prints when it skips verify because the origin is not one of the targets. It names the
   // origin that was checked and does not suggest a workers.dev URL (a Worker configured for another origin fails the
   // issuer check there).
+  // #219: the originProblem path's stdout line (its stderr line is unchanged).
+  const PROBLEM_LINE = (origin: string) => `==> Deployed, but verify cannot run against ${origin}; re-run npm run deploy -- --origin <an https origin>.`;
   const SKIP_PREFIX = "==> Deployed, but verify did not run.";
   const SKIP_LINE = (origin: string) =>
     `${SKIP_PREFIX} If ${origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
@@ -3576,15 +3583,14 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(created[0]!.auth).toBe(sha(`Bearer ${token}`));
     });
 
-    it("a target that carries one trailing slash still matches", () => {
+    // #219: origins are compared exactly, so a target written with a trailing slash is not the origin.
+    it("a target that carries one trailing slash is not a match: compared exactly, verify is skipped (#219)", () => {
       saveOrigin(SAVED);
 
       const result = run({ ...envToken, ...targets(`${SAVED}/`) });
 
-      expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain("==> Verify");
-      expect(result.stderr).not.toContain(NOT_AMONG);
-      expect(requests().some((request) => request.auth === sha(`Bearer ${adminToken}`) && request.host === hostOf(SAVED))).toBe(true);
+      expectSkipped(result, SAVED, `${SAVED}/`);
+      expect(requests().some((request) => request.auth === sha(`Bearer ${adminToken}`))).toBe(false);
     });
 
     it("a --origin that the deploy reported verifies", () => {
@@ -3676,7 +3682,8 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(result.status, result.stderr).toBe(0);
       expect(result.stderr).toContain("deploy: not running verify against http://typo.example: use https");
       expect(result.stderr).not.toContain(NOT_AMONG);
-      expect(result.stdout).toContain(RUN_LINE);
+      expect(result.stdout).toContain(PROBLEM_LINE("http://typo.example"));
+      expect(result.stdout).not.toContain(RUN_LINE);
       expect(requests().filter((request) => request.auth !== "")).toEqual([]);
     });
 
@@ -3692,7 +3699,9 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(requests().filter((request) => request.auth !== "")).toEqual([]);
     });
 
-    it("with no admin token to verify with, a non-target origin changes nothing: the usual run-verify line, exit 0, nothing sent", () => {
+    // #219: "run npm run verify" sends the admin token to the origin the person types, so with no token in hand an origin that
+    // is not a target gets the same skip line as when there is one (and no stderr line: nothing is being refused).
+    it("with no admin token to verify with, a non-target origin gets the skip line, not 'run npm run verify': exit 0, nothing sent (#219)", () => {
       saveOrigin(TYPO);
       setAccount({
         ...readAccount(),
@@ -3703,9 +3712,43 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       const result = run({ ...INTERACTIVE });
 
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain(RUN_LINE);
+      expect(result.stdout).toContain(SKIP_LINE(TYPO));
+      expect(result.stdout).not.toContain(RUN_LINE);
+      expect(result.stdout).not.toContain("Run npm run verify to check it");
+      expect(result.stderr).not.toContain("not running verify");
+      expect(result.stderr).not.toContain(NOT_AMONG);
       expect(result.stdout).not.toContain("==> Verify");
       expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    it("with no admin token and an origin that IS a target: the run-verify line stays, no stderr line (control, #219)", () => {
+      saveOrigin(SAVED);
+      setAccount({
+        ...readAccount(),
+        secrets: [ADMIN, KEY],
+        secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey },
+      });
+
+      const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, SAVED) });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(RUN_LINE);
+      expect(result.stdout).not.toContain(SKIP_PREFIX);
+      expect(result.stdout).not.toContain("==> Verify");
+      expect(result.stderr).not.toContain("not running verify");
+      expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    it("with no admin token and no targets reported, the origin is not among them: the skip line says none (#219)", () => {
+      saveOrigin(SAVED);
+      setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
+
+      const result = run({ ...INTERACTIVE, FAKE_DEPLOY_TARGETS: "[]" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(SKIP_LINE(SAVED));
+      expect(result.stdout).not.toContain(RUN_LINE);
+      expect(result.stderr).not.toContain("not running verify");
     });
   });
 
@@ -3729,17 +3772,18 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(result.stdout.split("\n").filter((line) => line.startsWith(SKIP_PREFIX))).toEqual([SKIP_LINE(TYPO)]);
     });
 
-    it("the other skips keep their existing line: non-https, and no admin token in hand", () => {
+    it("#219: a non-https origin gets the problem line, and no admin token in hand gets the skip line for a non-target origin", () => {
       saveOrigin("http://typo.example");
       const https = run({ ...INTERACTIVE });
-      expect(https.stdout).toContain(RUN_LINE);
+      expect(https.stdout).toContain(PROBLEM_LINE("http://typo.example"));
+      expect(https.stdout).not.toContain(RUN_LINE);
       expect(https.stdout).not.toContain(SKIP_PREFIX);
 
       saveOrigin(TYPO);
       setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
       const noToken = run({ ...INTERACTIVE });
-      expect(noToken.stdout).toContain(RUN_LINE);
-      expect(noToken.stdout).not.toContain(SKIP_PREFIX);
+      expect(noToken.stdout).toContain(SKIP_LINE(TYPO));
+      expect(noToken.stdout).not.toContain(RUN_LINE);
     });
   });
 
@@ -3847,7 +3891,7 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(existsSync(verifyLogFile) ? readFileSync(verifyLogFile, "utf8") : "").toBe("");
       expect(verifyRun.status, verifyRun.stdout + verifyRun.stderr).toBe(2);
       expect(verifyRun.stderr).toContain(
-        `verify: ${TYPO} was not among the last deploy's targets (none); pass --origin <host> or --trust-origin`,
+        `verify: ${TYPO} was not among the last deploy's targets (none); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`,
       );
     });
 
@@ -4805,6 +4849,17 @@ describe("originProblem: the one origin predicate (#213)", () => {
       expect(text, file).not.toContain("must be https://host with no path");
     }
   });
+
+  // #219: not only ^https?: but any regex literal that mentions http (^http(s)?:, https?:, ...). A legitimate one would be
+  // allowed here by its exact source.
+  const ALLOWED_HTTP_REGEXES: string[] = [];
+  it("no regex literal in deploy.ts or verify-deployment.ts mentions http (#219)", () => {
+    for (const file of ["scripts/deploy.ts", "scripts/verify-deployment.ts"]) {
+      const found = httpRegexLiterals(readFileSync(join(repo, file), "utf8")).filter((source) => !ALLOWED_HTTP_REGEXES.includes(source));
+
+      expect(found, file).toEqual([]);
+    }
+  });
 });
 
 describe("workersDevOrigin picks only a plain https workers.dev origin (#213 R2)", () => {
@@ -4854,7 +4909,6 @@ describe("workersDevOrigin picks only a plain https workers.dev origin (#213 R2)
 
 describe("deploy checks its origins with the shared predicate (#213)", { timeout: 30_000 }, () => {
   const WORKERS_DEV = "https://splitmind.fake-subdomain.workers.dev";
-  const RUN_LINE = "==> Deployed. Run npm run verify to check it (it asks for the admin token).";
   const NOT_AMONG = "is not among this deploy's targets";
   const hostOf = (origin: string) => new URL(origin).host;
   const sha = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -4987,7 +5041,8 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
         expect(result.status, result.stderr).toBe(0);
         expect(result.stderr).toContain(`deploy: not running verify against ${origin}: ${problem}`);
         expect(result.stderr).not.toContain("non-https origin");
-        expect(result.stdout).toContain(RUN_LINE);
+        expect(result.stdout).toContain(`==> Deployed, but verify cannot run against ${origin}; re-run npm run deploy -- --origin <an https origin>.`);
+        expect(result.stdout).not.toContain("Run npm run verify to check it");
         expect(result.stdout).not.toContain("==> Verify");
         expect(result.stdout).not.toContain("==> Deployed. Open");
         expect(requests().filter((request) => request.auth !== "")).toEqual([]);
@@ -5001,7 +5056,8 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
 
         expect(result.status, result.stderr).toBe(0);
         expect(result.stderr).toContain(`deploy: not running verify against ${origin}: ${problem}`);
-        expect(result.stdout).toContain(RUN_LINE);
+        expect(result.stdout).toContain(`==> Deployed, but verify cannot run against ${origin}; re-run npm run deploy -- --origin <an https origin>.`);
+        expect(result.stdout).not.toContain("Run npm run verify to check it");
         expect(requests().filter((request) => request.auth !== "")).toEqual([]);
         expect(result.stdout + result.stderr).not.toContain(adminToken);
         expect(result.stdout + result.stderr).not.toContain(encryptionKey);
@@ -5052,6 +5108,142 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
       expect(result.stdout).toContain("==> Verify");
       expect(result.stderr).not.toContain("not running verify");
       expect(requests().some((request) => request.method === "POST" && request.path === "/api/runtime-tokens" && request.host === "b.example:8443")).toBe(true);
+    });
+  });
+});
+
+// #219: follow-ups from the #204 and #213 reviews that are about tests rather than behaviour: a tripwire on the wrangler
+// output format the targets check relies on, a regex-literal scanner for the "one origin predicate" source tests, and the
+// pre-deploy state write when the saved lastTargets is malformed.
+describe("origin follow-ups (#219)", { timeout: 30_000 }, () => {
+  describe("wrangler's output-file format (the targets check depends on it)", () => {
+    // deploy.ts decides whether the admin token may go to an origin by looking for it in the targets wrangler reports. With
+    // wrangler 4.150 only workers.dev targets carry `https://`; routes and custom domains are bare hosts. A newer wrangler
+    // may print them differently, and this check would then quietly refuse (or accept) the wrong things.
+    // The vendored engine is a git submodule; it is installed by scripts/bootstrap.sh. Where it is not (a bare checkout, the
+    // `npm test` CI job) there is nothing to compare, so the test is skipped rather than passed.
+    const wranglerPackage = join(repo, "vendor/open-connector/node_modules/wrangler/package.json");
+
+    it.skipIf(!existsSync(wranglerPackage))("the wrangler that deploy runs is 4.150.0", () => {
+      const { version } = JSON.parse(readFileSync(wranglerPackage, "utf8")) as { version: string };
+
+      expect(
+        version,
+        "wrangler changed: re-check that deploy's targets check still matches its output-file targets format, then update this pin",
+      ).toBe("4.150.0");
+    });
+  });
+
+  describe("regexLiterals: the scanner behind the 'no origin regex' source tests", () => {
+    it("finds a regex literal that mentions http, however it is written", () => {
+      for (const source of [
+        "const a = /^https?:/.test(x);",
+        "const a = /^http(s)?:/.test(x);",
+        "const a = /https?:/.test(x);",
+        "const a = /^https?:\\/\\//i.test(x);",
+        "const a = /HTTP/.test(x);",
+        "const a = x.replace(/^http(s)?:\\/\\/[^/]+/, '');",
+        "if (x.match(/a|https/)) {}",
+        "return /http/.test(x);",
+        "const a = [/ftp/, /http/];",
+        "const a = cond ? /http/ : /ftp/;",
+        "const a = `${/https?:/.test(x)}`;",
+        "const a = /[/]http/.test(x);",
+      ]) {
+        expect(httpRegexLiterals(source), source).toHaveLength(1);
+      }
+    });
+
+    it("returns the regex's own source, flags left out", () => {
+      expect(regexLiterals("const a = /^a+b$/gi.test(x);")).toEqual(["^a+b$"]);
+      expect(regexLiterals("const a = /a\\/b/.test(x); const b = /[/]/u;")).toEqual(["a\\/b", "[/]"]);
+    });
+
+    it("does not report a string, a comment, a template's text, a division or a regex without http", () => {
+      for (const source of [
+        'const a = "https://example.com/";',
+        "const a = 'http://x' + \"/https?:/\";",
+        "// the regex /^https?:/ is gone\nconst a = 1;",
+        "/* /https?:/ */ const a = 1;",
+        "const a = `https://${host}/path`;",
+        "const a = total / count / https;",
+        "const a = (x) / http / 2;",
+        "const a = /^[a-z0-9-]+$/.test(x);",
+        "const a = x.protocol === 'https:';",
+      ]) {
+        expect(httpRegexLiterals(source), source).toEqual([]);
+      }
+    });
+
+    it("scans the scripts it guards without losing its place: it finds the regexes that are there, and none mentions http", () => {
+      for (const file of ["scripts/deploy.ts", "scripts/verify-deployment.ts"]) {
+        const found = regexLiterals(readFileSync(join(repo, file), "utf8"));
+
+        expect(found.length, file).toBeGreaterThan(0);
+        expect(found, file).toContain(file.endsWith("deploy.ts") ? "^[a-z0-9][a-z0-9-]{0,62}$" : "\\u001b\\[20[01]~");
+      }
+    });
+  });
+
+  describe("a saved lastTargets that is not a list of strings is written back as [] before the deploy", () => {
+    const WORKERS_DEV = "https://splitmind.fake-subdomain.workers.dev";
+    const savedState = () => JSON.parse(readFileSync(join(checkout, "splitmind.local.json"), "utf8")) as Record<string, unknown>;
+    const writeSaved = (lastTargets: unknown) =>
+      writeFileSync(
+        join(checkout, "splitmind.local.json"),
+        JSON.stringify({
+          workerName: "splitmind",
+          d1: { name: "splitmind-db", id: "d1-id-0" },
+          kv: {
+            transit: { title: "splitmind-transit-files", id: "kv-id-0" },
+            oauth: { title: "splitmind-oauth", id: "kv-id-1" },
+          },
+          origin: WORKERS_DEV,
+          lastTargets,
+        }),
+      );
+    const envToken = { SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey };
+
+    const malformed: [string, unknown][] = [
+      ['the string "x"', "x"],
+      ["[1]", [1]],
+      ["{}", {}],
+      ["an object keyed like a list", { 0: WORKERS_DEV }],
+      ["null", null],
+      ["a number", 5],
+      ["a list with one non-string", [WORKERS_DEV, 7]],
+      ["a list of lists", [[WORKERS_DEV]]],
+    ];
+    for (const [label, value] of malformed) {
+      // The deploy fails, so the state on disk is the one written before it: it must not carry the malformed value.
+      it(`${label}, same origin, the deploy fails: lastTargets on disk is []`, () => {
+        writeSaved(value);
+
+        const result = deployWith({ ...envToken, FAKE_FAIL_DEPLOY: "1" });
+
+        expect(result.status, result.stderr).toBe(1);
+        expect(readAccount().calls.some((call) => call.startsWith("deploy"))).toBe(true);
+        expect(savedState().origin).toBe(WORKERS_DEV);
+        expect(savedState().lastTargets).toEqual([]);
+      });
+    }
+
+    it("a well-formed list is kept as it is (control)", () => {
+      writeSaved([WORKERS_DEV, "https://custom.example"]);
+
+      const result = deployWith({ ...envToken, FAKE_FAIL_DEPLOY: "1" });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV, "https://custom.example"]);
+    });
+
+    it("an empty list stays an empty list (control)", () => {
+      writeSaved([]);
+
+      const result = deployWith({ ...envToken, FAKE_FAIL_DEPLOY: "1" });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(savedState().lastTargets).toEqual([]);
     });
   });
 });

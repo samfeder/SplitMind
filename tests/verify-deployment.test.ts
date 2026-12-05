@@ -1,11 +1,12 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanPastedSecret, tokenSafeOrigin, verify as verifyDeployment } from "../scripts/verify-deployment.ts";
+import { httpRegexLiterals } from "./regex-literals.ts";
+import { cleanPastedSecret, originMismatch, tokenSafeOrigin, verify as verifyDeployment } from "../scripts/verify-deployment.ts";
 
 // Runs the real scripts/verify-deployment.ts against a stand-in Worker: a local HTTP server that answers like
 // OpenConnector does. One variant follows the SplitMind policy; the other leaves the raw proxy open.
@@ -770,8 +771,9 @@ describe("npm run verify asks before sending the admin token to an origin deploy
     `verify: --origin ${given} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
   const DECLINED = "verify: not sending the admin token; nothing was checked";
   const WORKERS_DEV = "https://splitmind.fake-subdomain.workers.dev";
+  // #219: the refusal names the three ways out.
   const NOT_TARGET = (origin: string, targets: string) =>
-    `verify: ${origin} was not among the last deploy's targets (${targets}); pass --origin <host> or --trust-origin`;
+    `verify: ${origin} was not among the last deploy's targets (${targets}); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`;
   const TARGET_QUESTION = (origin: string, targets: string) =>
     `Send the admin token to ${origin}? The last deploy did not report it as one of its targets (${targets}). [y/N] `;
   const QUESTION = (given: string, saved: string) =>
@@ -895,24 +897,25 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(countedRequests).toEqual([]);
     });
 
-    it("a saved origin that differs only by its trailing slash is the same origin, not a mismatch (control)", async () => {
+    // #219: origins are compared exactly, so a saved origin that differs by a trailing slash is a different origin.
+    it("a saved origin that differs only by its trailing slash is a mismatch: exit 2, nothing sent (#219)", async () => {
       const origin = await startCounting();
       save(`${origin}/`);
 
       const result = await run(["--origin", origin]);
 
-      expect(result.stderr).not.toContain("is not the origin saved by deploy");
-      expect(result.status).not.toBe(2);
-      expect(countedRequests.length).toBeGreaterThan(0);
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(REFUSAL(origin, `${origin}/`));
+      expect(countedRequests).toEqual([]);
     });
 
-    it("the refusal names the saved origin as it is in the file, trailing slash stripped", async () => {
+    it("the refusal names the saved origin exactly as it is in the file, trailing slash kept (#219)", async () => {
       save(`${SAVED}/`);
 
       const result = await run(["--origin", OTHER], ADMIN, withRecorder());
 
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain(`verify: --origin ${OTHER} is not the origin saved by deploy (${SAVED}); pass --trust-origin`);
+      expect(result.stderr).toContain(`verify: --origin ${OTHER} is not the origin saved by deploy (${SAVED}/); pass --trust-origin`);
       expect(recorded()).toEqual([]);
     });
   });
@@ -1005,15 +1008,16 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(result.stdout + result.stderr).not.toContain("[y/N]");
     });
 
-    it("equal origins that differ only by a trailing slash on the saved one: runs without a question", async () => {
+    it("origins that differ only by a trailing slash on the saved one are not equal: refused, not run (#219)", async () => {
       const origin = await startWorker({ proxyOpen: false });
       save(`${origin}/`);
 
       const result = await run(["--origin", origin]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(result.stdout).toContain("All 28 checks passed.");
-      expect(result.stdout + result.stderr).not.toContain("[y/N]");
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(REFUSAL(origin, `${origin}/`));
+      expect(result.stdout).not.toContain("Verifying");
+      expect(deletedTokens).toEqual([]);
     });
 
     it("no --origin: the saved origin is used, with no question", async () => {
@@ -1028,9 +1032,12 @@ describe("npm run verify asks before sending the admin token to an origin deploy
     });
   });
 
-  describe("interactive: stdin and stdout are a terminal", () => {
+  // #219: decided when the file is collected, so a machine without python3 or its pty module reports these as skipped.
+  const hasPty = spawnSync("python3", ["-I", "-c", "import os, pty, select, signal"], { stdio: "ignore" }).status === 0;
+
+  describe.skipIf(!hasPty)("interactive: stdin and stdout are a terminal", () => {
     // Python's pty gives the script a real terminal; node's spawn cannot. It types ANSWER when the question appears and
-    // prints everything the terminal showed. Skipped when no python3 or pty is available.
+    // prints everything the terminal showed. Skipped when no python3 or pty is available (see hasPty above).
     const driver = () => {
       const file = join(dir, "pty-driver.py");
       writeFileSync(
@@ -1429,24 +1436,26 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(result.stdout).toContain("All 28 checks passed.");
     });
 
-    it("a lastTargets entry with one trailing slash still counts as the origin", async () => {
-      const origin = await startWorker({ proxyOpen: false });
+    it("a lastTargets entry with a trailing slash is not the origin: compared exactly, so it is refused (#219)", async () => {
+      const origin = await startCounting();
       save(origin, [`${origin}/`]);
 
       const result = await run([]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(result.stderr).not.toContain("was not among");
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(origin, `${origin}/`));
+      expect(countedRequests).toEqual([]);
     });
 
-    it("a saved origin with a trailing slash is compared without it", async () => {
-      const origin = await startWorker({ proxyOpen: false });
+    it("a saved origin with a trailing slash is not in canonical form: refused before anything is sent (#219)", async () => {
+      const origin = await startCounting();
       save(`${origin}/`, [origin]);
 
       const result = await run([]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(result.stderr).not.toContain("was not among");
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(`verify: the saved origin ${origin}/: not in canonical form; use ${origin}`);
+      expect(countedRequests).toEqual([]);
     });
 
     it("no lastTargets field (older state): unchanged, runs", async () => {
@@ -1483,13 +1492,13 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(recorded()).toEqual([]);
     });
 
-    it("E2 with a trailing slash on the saved origin: still the same origin, still refused", async () => {
+    it("E2 with a trailing slash on the saved origin: a different origin (compared exactly), refused as a mismatch (#219)", async () => {
       save(`${SAVED}/`, [WORKERS_DEV]);
 
       const result = await run(["--origin", SAVED], ADMIN, withRecorder());
 
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain(NOT_TARGET(SAVED, WORKERS_DEV));
+      expect(result.stderr).toContain(REFUSAL(SAVED, `${SAVED}/`));
       expect(recorded()).toEqual([]);
     });
 
@@ -1526,14 +1535,15 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(result.status, result.stderr).toBe(0);
     });
 
-    it("R7: the same when the lastTargets entry carries one trailing slash", async () => {
-      const origin = await startWorker({ proxyOpen: false });
+    it("R7: a lastTargets entry that carries a trailing slash is not the origin, so the saved-origin mismatch stands (#219)", async () => {
+      const origin = await startCounting();
       save("https://typo.example", [`${origin}/`]);
 
       const result = await run(["--origin", origin]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(REFUSAL(origin, "https://typo.example"));
+      expect(countedRequests).toEqual([]);
     });
 
     it("R7: an explicit --origin that is neither the saved origin nor among lastTargets is still refused with the saved-origin message", async () => {
@@ -1730,6 +1740,7 @@ describe("verify and npm run verify check the origin with the shared predicate (
       for (const origin of ["ftp://b.example", "ws://b.example", "wss://b.example"]) {
         const failure = await failureOf(origin);
 
+        expect(failure, origin).toBeInstanceOf(Error);
         expect(failure!.message, origin).toBe(refusedMessage(origin, "use https"));
       }
       expect(urls).toEqual([]);
@@ -1740,12 +1751,14 @@ describe("verify and npm run verify check the origin with the shared predicate (
       for (const origin of ["http://127.0.0.2", "http://0.0.0.0", "http://[::ffff:127.0.0.1]"]) {
         const failure = await failureOf(origin);
 
+        expect(failure, origin).toBeInstanceOf(Error);
         expect(failure!.message, origin).toBe(refusedMessage(origin, HTTP_ONLY_LOOPBACK));
       }
       // The same loopback host written in a non-canonical way is told its canonical form, which verify does accept.
       for (const origin of ["http://127.0.0.1:80", "http://2130706433", "http://127.1"]) {
         const failure = await failureOf(origin);
 
+        expect(failure, origin).toBeInstanceOf(Error);
         expect(failure!.message, origin).toBe(refusedMessage(origin, "not in canonical form; use http://127.0.0.1"));
       }
       expect(urls).toEqual([]);
@@ -1789,6 +1802,7 @@ describe("verify and npm run verify check the origin with the shared predicate (
 
       const failure = await failureOf("http://localhost");
 
+      expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
       expect(failure!.message).toBe(refusedMessage("http://localhost", HTTP_ONLY_LOOPBACK));
       expect(urls).toEqual([]);
     });
@@ -2009,14 +2023,15 @@ describe("verify and npm run verify check the origin with the shared predicate (
       expect(recorded().length).toBeGreaterThan(0);
     });
 
-    it("a saved origin with one trailing slash is still the same origin (control: no refusal)", async () => {
+    it("a saved origin with one trailing slash is not canonical: exit 2, the canonical-form problem, no request (#219)", async () => {
       save("https://saved.example/");
 
       const result = await run([]);
 
-      expect(result.stderr).not.toContain("the saved origin");
-      expect(result.status).not.toBe(2);
-      expect(recorded().length).toBeGreaterThan(0);
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("verify: the saved origin https://saved.example/: not in canonical form; use https://saved.example");
+      expect(result.stdout).not.toContain("Verifying");
+      expect(recorded()).toEqual([]);
     });
   });
 
@@ -2045,6 +2060,564 @@ describe("verify and npm run verify check the origin with the shared predicate (
     it("it takes the origin predicate from deploy.ts and carries no origin regex of its own", () => {
       expect(text).toMatch(/import\s*\{[^}]*\boriginProblem\b[^}]*\}\s*from "\.\/deploy\.ts"/);
       expect(text).not.toMatch(/\^https\??:/);
+    });
+
+    // #219: not only ^https?: but any regex literal that mentions http (^http(s)?:, https?:, ...). A legitimate one would be
+    // allowed here by its exact source.
+    const ALLOWED_HTTP_REGEXES: string[] = [];
+    it("no regex literal in it mentions http (#219)", () => {
+      expect(httpRegexLiterals(text).filter((source) => !ALLOWED_HTTP_REGEXES.includes(source))).toEqual([]);
+    });
+  });
+});
+
+// #219: follow-ups from the #204 and #213 reviews. A splitmind.local.json that cannot be read is not a crash and not a
+// pass: the saved origin cannot be checked, so --origin is treated like a mismatch. Origins are compared exactly (no
+// trailing-slash rule anywhere). A lastTargets list is held against --origin even when deploy saved no origin.
+describe("npm run verify: unreadable state, exact origins, lastTargets without a saved origin (#219)", () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const WORKERS_DEV = "https://splitmind.fake-subdomain.workers.dev";
+  const DECLINED = "verify: not sending the admin token; nothing was checked";
+  const LEAK = "SECRETMARKER";
+
+  const NO_ORIGIN = (reason: string) =>
+    `verify: splitmind.local.json is unreadable (${reason}); pass --origin <origin> or re-run npm run deploy`;
+  const UNREADABLE_REFUSAL = (reason: string, origin: string) =>
+    `verify: splitmind.local.json is unreadable (${reason}), so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
+  const UNREADABLE_QUESTION = (origin: string) =>
+    `Send the admin token to ${origin}? splitmind.local.json is unreadable, so it cannot be checked against deploy's origin. [y/N] `;
+  const TARGET_QUESTION = (origin: string, targets: string) =>
+    `Send the admin token to ${origin}? The last deploy did not report it as one of its targets (${targets}). [y/N] `;
+  // Written as literals, not built from a helper: this is the text the spec pins.
+  const LAST_TARGETS_REFUSAL =
+    "verify: https://saved.example was not among the last deploy's targets (https://splitmind.fake-subdomain.workers.dev); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin";
+
+  // What the file holds, and the reason verify gives for it. The marker must never be echoed back.
+  const UNREADABLE: [string, string, string][] = [
+    ["a truncated object", `{not json ${LEAK}`, "not valid JSON"],
+    ["an empty file", "", "not valid JSON"],
+    ["plain text", `${LEAK} is not json`, "not valid JSON"],
+    ["an empty array", "[]", "not a JSON object"],
+    ["an array of objects", `[{"origin":"${LEAK}"}]`, "not a JSON object"],
+    ["null", "null", "not a JSON object"],
+    ["a string", `"${LEAK}"`, "not a JSON object"],
+    ["a number", "5", "not a JSON object"],
+    ["a number origin", '{"origin":5}', "origin is not a string"],
+    ["a boolean origin", `{"origin":true,"note":"${LEAK}"}`, "origin is not a string"],
+    ["an array origin", `{"origin":["${LEAK}"]}`, "origin is not a string"],
+    ["an object origin", `{"origin":{"host":"${LEAK}"}}`, "origin is not a string"],
+  ];
+
+  let dir: string;
+  let checkoutScript: string;
+  let requestLog: string;
+  let recorder: string;
+  let counting: Server | undefined;
+  let countedRequests: string[];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "splitmind-verify-219-"));
+    mkdirSync(join(dir, "scripts"));
+    for (const file of ["scripts/verify-deployment.ts", "scripts/deploy.ts", "wrangler.template.jsonc"]) copyFileSync(join(repoRoot, file), join(dir, file));
+    checkoutScript = join(dir, "scripts/verify-deployment.ts");
+    requestLog = join(dir, "requests.ndjson");
+    recorder = join(dir, "recorder.mjs");
+    // Replaces fetch with a recorder that answers 500 to everything, so no run can reach a real host.
+    writeFileSync(
+      recorder,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "globalThis.fetch = async (input, init = {}) => {",
+        "  const url = new URL(String(input));",
+        "  appendFileSync(process.env.REQUEST_LOG, JSON.stringify({ host: url.host, path: url.pathname }) + String.fromCharCode(10));",
+        '  return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });',
+        "};",
+        "",
+      ].join("\n"),
+    );
+    countedRequests = [];
+  });
+
+  afterEach(async () => {
+    if (counting) await new Promise((done) => counting!.close(done));
+    counting = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const writeRaw = (text: string) => writeFileSync(join(dir, "splitmind.local.json"), text);
+  const save = (origin: string | undefined, lastTargets?: unknown) =>
+    writeRaw(JSON.stringify({ workerName: "splitmind", ...(origin === undefined ? {} : { origin }), ...(lastTargets === undefined ? {} : { lastTargets }) }));
+
+  const recorded = () =>
+    existsSync(requestLog)
+      ? readFileSync(requestLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { host: string; path: string })
+      : [];
+
+  /** A server that records every request and answers 500: a refused run must never reach it. */
+  async function startCounting(): Promise<string> {
+    counting = createServer((request, response) => {
+      countedRequests.push(request.url ?? "");
+      send(response, 500, {});
+    });
+    await new Promise<void>((done) => counting!.listen(0, "127.0.0.1", done));
+    return `http://127.0.0.1:${(counting.address() as AddressInfo).port}`;
+  }
+
+  /** `input` undefined: not interactive (stdin and stdout are pipes). Otherwise the test seam makes verify ask, and the answer is `input`. */
+  async function run(args: string[], options: { token?: string | null; recorder?: boolean; input?: string } = {}) {
+    const { SPLITMIND_ADMIN_TOKEN: _outer, SPLITMIND_TEST_INTERACTIVE: _interactive, NODE_OPTIONS: _options, ...rest } = process.env;
+    const token = options.token === undefined ? ADMIN : options.token;
+    const env: NodeJS.ProcessEnv = {
+      ...rest,
+      ...(token === null ? {} : { SPLITMIND_ADMIN_TOKEN: token }),
+      REQUEST_LOG: requestLog,
+      ...(options.recorder ? { NODE_OPTIONS: `--import=${recorder}` } : {}),
+      ...(options.input === undefined ? {} : { SPLITMIND_TEST_INTERACTIVE: "1", SPLITMIND_WRANGLER: "/usr/bin/true" }),
+    };
+    const child = spawn(process.execPath, [checkoutScript, ...args], { env, cwd: dir });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    if (options.input !== undefined) child.stdin.end(options.input);
+    const status = await new Promise<number | null>((done) => child.on("close", done));
+    return { status, stdout, stderr };
+  }
+
+  const noCrash = (stderr: string) => {
+    expect(stderr).not.toMatch(/SyntaxError|TypeError|Unexpected token|JSON\.parse|\n\s+at /);
+    expect(stderr).not.toContain(LEAK);
+  };
+
+  describe("A1: an unreadable splitmind.local.json and no --origin", () => {
+    for (const [label, content, reason] of UNREADABLE) {
+      it(`${label}: exit 2, "${reason}", no request, no SyntaxError, the contents not echoed`, async () => {
+        writeRaw(content);
+
+        const result = await run([], { recorder: true });
+
+        expect(result.status, result.stdout + result.stderr).toBe(2);
+        expect(result.stderr).toContain(NO_ORIGIN(reason));
+        noCrash(result.stderr);
+        expect(result.stdout).not.toContain(LEAK);
+        expect(result.stdout).not.toContain("Verifying");
+        expect(recorded()).toEqual([]);
+        expect(result.stdout + result.stderr).not.toContain(ADMIN);
+      });
+    }
+
+    it("the message comes before the token step: with no admin token set it is still this message", async () => {
+      writeRaw("{not json");
+
+      const result = await run([], { token: null, recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(NO_ORIGIN("not valid JSON"));
+      expect(result.stderr).not.toContain("set SPLITMIND_ADMIN_TOKEN");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("--trust-origin does not help when there is no origin to trust: the same exit 2", async () => {
+      writeRaw("{not json");
+
+      const result = await run(["--trust-origin"], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NO_ORIGIN("not valid JSON"));
+      expect(recorded()).toEqual([]);
+    });
+  });
+
+  describe("A2: an unreadable splitmind.local.json with --origin", () => {
+    for (const [label, content, reason] of UNREADABLE) {
+      it(`${label}, not interactive, no --trust-origin: exit 2 with the pinned refusal, and the server sees nothing`, async () => {
+        writeRaw(content);
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin]);
+
+        expect(result.status, result.stdout + result.stderr).toBe(2);
+        expect(result.stderr).toContain(UNREADABLE_REFUSAL(reason, origin));
+        noCrash(result.stderr);
+        expect(result.stdout).not.toContain("Verifying");
+        expect(countedRequests).toEqual([]);
+        expect(result.stdout + result.stderr).not.toContain(ADMIN);
+      });
+
+      it(`${label}, with --trust-origin: no question, the run goes ahead against the given origin`, async () => {
+        writeRaw(content);
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await run(["--origin", origin, "--trust-origin"]);
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(`Verifying ${origin}`);
+        expect(result.stdout).toContain("All 28 checks passed.");
+        expect(result.stderr).not.toContain("unreadable");
+        expect(result.stdout + result.stderr).not.toContain("[y/N]");
+        expect(deletedTokens).toEqual(["token-1"]);
+      });
+    }
+
+    it("the refusal comes before the token step: with no admin token set it is still the origin refusal", async () => {
+      writeRaw("{not json");
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin], { token: null });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(UNREADABLE_REFUSAL("not valid JSON", origin));
+      expect(result.stderr).not.toContain("set SPLITMIND_ADMIN_TOKEN");
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("an origin that is not canonical is still refused as such, before and without any request", async () => {
+      writeRaw("{not json");
+
+      const result = await run(["--origin", "http://example.com"], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("http://example.com");
+      noCrash(result.stderr);
+      expect(recorded()).toEqual([]);
+    });
+
+    describe("interactive (the stdin seam: verify asks although stdin is a pipe)", () => {
+      it("asks the pinned question, naming the origin", async () => {
+        writeRaw("{not json");
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin], { input: "n\n" });
+
+        expect(result.stdout).toContain(UNREADABLE_QUESTION(origin));
+        expect(result.stdout).not.toContain(LEAK);
+        expect(result.stderr).not.toContain(LEAK);
+      });
+
+      for (const [label, content] of [
+        ["not valid JSON", "{not json"],
+        ["a non-object", "[]"],
+        ["a non-string origin", '{"origin":5}'],
+      ] as const) {
+        it(`${label}: no, nothing is sent and the run does not verify (exit 2, the existing decline line)`, async () => {
+          writeRaw(content);
+          const origin = await startCounting();
+
+          const result = await run(["--origin", origin], { input: "n\n" });
+
+          expect(result.stdout).toContain(UNREADABLE_QUESTION(origin));
+          expect(result.stderr).toContain(DECLINED);
+          expect(result.status).toBe(2);
+          expect(result.stdout).not.toContain("Verifying");
+          expect(countedRequests).toEqual([]);
+        });
+      }
+
+      it("a closed stdin (^D) counts as no", async () => {
+        writeRaw("{not json");
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin], { input: "" });
+
+        expect(result.stdout).toContain(UNREADABLE_QUESTION(origin));
+        expect(result.stderr).toContain(DECLINED);
+        expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
+
+      for (const answer of ["y", "YES"]) {
+        it(`${answer} continues: the run goes ahead against the given origin`, async () => {
+          writeRaw("{not json");
+          const origin = await startWorker({ proxyOpen: false });
+
+          const result = await run(["--origin", origin], { input: `${answer}\n` });
+
+          expect(result.stdout).toContain(UNREADABLE_QUESTION(origin));
+          expect(result.stdout).toContain("All 28 checks passed.");
+          expect(result.status, result.stderr).toBe(0);
+          expect(deletedTokens).toEqual(["token-1"]);
+        });
+      }
+
+      it("--trust-origin: no question at all", async () => {
+        writeRaw("{not json");
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await run(["--origin", origin, "--trust-origin"], { input: "n\n" });
+
+        expect(result.stdout).not.toContain("[y/N]");
+        expect(result.stdout).toContain("All 28 checks passed.");
+        expect(result.status).toBe(0);
+      });
+    });
+
+    describe("controls: a file that is readable is not unreadable", () => {
+      it("an object with no origin and --origin: runs, no question", async () => {
+        writeRaw('{"workerName":"splitmind"}');
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await run(["--origin", origin]);
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stderr).not.toContain("unreadable");
+        expect(result.stdout + result.stderr).not.toContain("[y/N]");
+      });
+
+      it("an empty object and no --origin: the usual 'deploy first' message, not 'unreadable'", async () => {
+        writeRaw("{}");
+
+        const result = await run([], { recorder: true });
+
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
+        expect(result.stderr).not.toContain("unreadable");
+      });
+
+      it("no file at all: today's behaviour exactly (runs with --origin, 'deploy first' without)", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+
+        const given = await run(["--origin", origin]);
+        expect(given.status, given.stdout + given.stderr).toBe(0);
+        expect(given.stderr).not.toContain("unreadable");
+
+        const bare = await run([], { recorder: true });
+        expect(bare.status).toBe(2);
+        expect(bare.stderr).toContain("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
+        expect(bare.stderr).not.toContain("unreadable");
+      });
+    });
+  });
+
+  describe("A3: origins are compared exactly; there is no trailing-slash rule", () => {
+    it("a saved origin https://x.example/ (no --origin): exit 2 with the canonical-form problem, zero requests", async () => {
+      save("https://x.example/");
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("verify: the saved origin https://x.example/: not in canonical form; use https://x.example");
+      expect(result.stdout).not.toContain("Verifying");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("the same when lastTargets lists the slash form itself: the saved origin is still not canonical", async () => {
+      save("https://x.example/", ["https://x.example/"]);
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("verify: the saved origin https://x.example/: not in canonical form; use https://x.example");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("--origin https://x.example against a saved https://x.example/: a mismatch, saved shown as in the file", async () => {
+      save("https://x.example/");
+
+      const result = await run(["--origin", "https://x.example"], { recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(
+        "verify: --origin https://x.example is not the origin saved by deploy (https://x.example/); pass --trust-origin to send the admin token there anyway",
+      );
+      expect(recorded()).toEqual([]);
+    });
+
+    it("a lastTargets entry that differs from the origin only by a trailing slash is not the origin", async () => {
+      save("https://x.example", ["https://x.example/"]);
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(
+        "verify: https://x.example was not among the last deploy's targets (https://x.example/); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin",
+      );
+      expect(recorded()).toEqual([]);
+    });
+
+    describe("originMismatch (exported)", () => {
+      it("is true when the origins differ only by a trailing slash, either way round", () => {
+        expect(originMismatch("https://a", "https://a/")).toBe(true);
+        expect(originMismatch("https://a/", "https://a")).toBe(true);
+        expect(originMismatch("https://a//", "https://a/")).toBe(true);
+      });
+
+      it("is false for equal origins", () => {
+        expect(originMismatch("https://a", "https://a")).toBe(false);
+        expect(originMismatch("https://a:8443", "https://a:8443")).toBe(false);
+        expect(originMismatch("https://a/", "https://a/")).toBe(false);
+      });
+
+      it("is true for different origins", () => {
+        expect(originMismatch("https://a", "https://b")).toBe(true);
+        expect(originMismatch("https://a", "http://a")).toBe(true);
+        expect(originMismatch("https://a", "https://a:8443")).toBe(true);
+      });
+
+      it("is false when either side is missing (nothing to compare)", () => {
+        expect(originMismatch(undefined, "https://a")).toBe(false);
+        expect(originMismatch("https://a", undefined)).toBe(false);
+        expect(originMismatch(undefined, undefined)).toBe(false);
+        expect(originMismatch("", "https://a")).toBe(false);
+      });
+    });
+  });
+
+  describe("A4: the lastTargets refusal names the three ways out", () => {
+    it("a saved origin that is not among the targets: the pinned text, word for word", async () => {
+      save("https://saved.example", [WORKERS_DEV]);
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(LAST_TARGETS_REFUSAL);
+      expect(result.stderr).not.toContain("pass --origin <host> or --trust-origin");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("with several targets and with none, the list is joined by a comma and a space, or says none", async () => {
+      save("https://saved.example", [WORKERS_DEV, "https://second.example"]);
+      const several = await run([], { recorder: true });
+      expect(several.stderr).toContain(
+        `verify: https://saved.example was not among the last deploy's targets (${WORKERS_DEV}, https://second.example); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`,
+      );
+
+      save("https://saved.example", []);
+      const none = await run([], { recorder: true });
+      expect(none.stderr).toContain(
+        "verify: https://saved.example was not among the last deploy's targets (none); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin",
+      );
+      expect(recorded()).toEqual([]);
+    });
+  });
+
+  describe("A5: a lastTargets list is held against the origin even when deploy saved no origin", () => {
+    it("no saved origin, --origin not among the targets, not interactive: exit 2 with the lastTargets refusal, zero requests", async () => {
+      save(undefined, [WORKERS_DEV]);
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(
+        `verify: ${origin} was not among the last deploy's targets (${WORKERS_DEV}); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`,
+      );
+      expect(result.stdout).not.toContain("Verifying");
+      expect(countedRequests).toEqual([]);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    });
+
+    it("the same with a hosted origin and the recorder (nothing leaves the machine)", async () => {
+      save(undefined, ["https://a.b.workers.dev"]);
+
+      const result = await run(["--origin", "https://other.example"], { recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(
+        "verify: https://other.example was not among the last deploy's targets (https://a.b.workers.dev); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin",
+      );
+      expect(result.stderr).not.toContain("is not the origin saved by deploy");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("an empty lastTargets says none", async () => {
+      save(undefined, []);
+
+      const result = await run(["--origin", "https://other.example"], { recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: https://other.example was not among the last deploy's targets (none);");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("the refusal comes before the token step", async () => {
+      save(undefined, [WORKERS_DEV]);
+
+      const result = await run(["--origin", "https://other.example"], { token: null, recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("was not among the last deploy's targets");
+      expect(result.stderr).not.toContain("set SPLITMIND_ADMIN_TOKEN");
+    });
+
+    it("--trust-origin skips it: the run goes ahead", async () => {
+      save(undefined, [WORKERS_DEV]);
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin, "--trust-origin"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stderr).not.toContain("was not among");
+    });
+
+    it("an --origin that IS among the targets needs no question (control)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(undefined, [WORKERS_DEV, origin]);
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stderr).not.toContain("was not among");
+    });
+
+    it("no lastTargets field and no saved origin: --origin runs as before (control: only a list holds it)", async () => {
+      save(undefined);
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stderr).not.toContain("was not among");
+    });
+
+    it("a lastTargets list but no origin anywhere keeps the 'deploy first' message (control)", async () => {
+      save(undefined, [WORKERS_DEV]);
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
+    });
+
+    describe("interactive (the stdin seam)", () => {
+      it("asks the lastTargets question, naming the origin and the targets", async () => {
+        save(undefined, [WORKERS_DEV]);
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin], { input: "n\n" });
+
+        expect(result.stdout).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+        expect(result.stderr).toContain(DECLINED);
+        expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("yes goes ahead", async () => {
+        save(undefined, [WORKERS_DEV]);
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await run(["--origin", origin], { input: "y\n" });
+
+        expect(result.stdout).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+        expect(result.stdout).toContain("All 28 checks passed.");
+        expect(result.status, result.stderr).toBe(0);
+      });
+
+      it("a closed stdin counts as no", async () => {
+        save(undefined, []);
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin], { input: "" });
+
+        expect(result.stdout).toContain(TARGET_QUESTION(origin, "none"));
+        expect(result.stderr).toContain(DECLINED);
+        expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
     });
   });
 });
