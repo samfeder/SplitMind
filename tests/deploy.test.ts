@@ -1848,6 +1848,7 @@ const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
 // FAKE_VERIFY_THROW=1 makes any request with an Authorization header throw, with that header in the message;
 // FAKE_FLAKY_AUTH="<METHOD> <path>:<n>" answers the first n requests to that endpoint 401 unauthorized, as a secret that has
 // not propagated yet would, and then answers normally (the counter lives in the deploy process, so it spans both verify runs).
+// FAKE_DELETE_FAILS=1 answers every DELETE of a runtime token 500, so verify's "temporary runtime token deleted" check fails.
 // Every logged line also carries ts (Date.now()).
 const FAKE_WORKER_STUB = `import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -1910,7 +1911,9 @@ globalThis.fetch = async (input, init = {}) => {
   const admin = auth.startsWith("Bearer ") && auth !== "Bearer " + RUNTIME;
   if (key === "GET /api/connections") return admin ? reply(200, []) : reply(401, { errorCode: "unauthorized" });
   if (key === "POST /api/runtime-tokens") return admin ? reply(201, { token: RUNTIME, record: { id: "token-1" } }) : reply(401, { errorCode: "unauthorized" });
-  if (method === "DELETE" && url.pathname.startsWith("/api/runtime-tokens/")) return reply(200, { ok: true });
+  if (method === "DELETE" && url.pathname.startsWith("/api/runtime-tokens/")) {
+    return process.env.FAKE_DELETE_FAILS === "1" ? reply(500, { errorCode: "internal" }) : reply(200, { ok: true });
+  }
   if (auth !== "Bearer " + RUNTIME) return reply(401, { errorCode: "unauthorized" });
   if (url.pathname.startsWith("/v1/proxy/")) return reply(403, { success: false, errorCode: "proxy_blocked" });
   if (key === "GET /v1/providers") return reply(200, { success: true, data: OFFERED.map((service) => ({ service })) });
@@ -4410,6 +4413,57 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
       const retryAt = result.stdout.search(RETRY_LINE);
       expect(retryAt).toBeGreaterThan(-1);
       expect(result.stdout.slice(retryAt)).toMatch(/^\d+ of \d+ checks failed\.$/m);
+    });
+  });
+
+  describe("R2 (round 2): a run whose temporary runtime token was not deleted is not retried", () => {
+    const DELETE_FAIL_LINE = /^FAIL {2}temporary runtime token deleted {2}\(.*\)$/m;
+
+    it("the delete fails along with another check, after secrets were put: no retry line, one verify run, exit 1, the deletion FAIL line printed", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1), FAKE_DELETE_FAILS: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toMatch(DELETE_FAIL_LINE);
+      expect(result.stdout).not.toContain("retrying once");
+      expect(result.stdout).not.toMatch(RETRY_LINE);
+      expect(verifyRuns()).toBe(1);
+      expect(providerRequests()).toHaveLength(1);
+      expect(requests().filter((request) => request.method === "DELETE")).toHaveLength(1);
+      expect(result.stdout).toMatch(/^2 of \d+ checks failed\.$/m);
+      expect(result.stderr).toMatch(FAILED_MESSAGE);
+      expect(result.stdout).not.toContain("==> Deployed. Open");
+      const token = storedAdminToken();
+      expect(count(result.stdout, token)).toBe(1);
+      expect(result.stderr).not.toContain(token);
+    });
+
+    it("the delete failing alone is not retried either", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_DELETE_FAILS: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toMatch(DELETE_FAIL_LINE);
+      expect(result.stdout).toMatch(/^1 of \d+ checks failed\.$/m);
+      expect(result.stdout).not.toContain("retrying once");
+      expect(verifyRuns()).toBe(1);
+      expect(result.stderr).toMatch(FAILED_MESSAGE);
+    });
+
+    it("control: the delete succeeds and another check fails, so it still retries and passes", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toMatch(RETRY_LINE);
+      expect(result.stdout).not.toMatch(DELETE_FAIL_LINE);
+      expect(verifyRuns()).toBe(2);
+      expect(requests().filter((request) => request.method === "DELETE")).toHaveLength(2);
+    });
+
+    it("control: the delete succeeds and another check keeps failing: retried once, exit 1", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(99) });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toMatch(RETRY_LINE);
+      expect(verifyRuns()).toBe(2);
     });
   });
 
