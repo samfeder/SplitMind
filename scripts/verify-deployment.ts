@@ -3,16 +3,18 @@
 // default connection for any provider, so a write that names no account is refused; no account connected twice).
 // Prints one PASS/FAIL line per check; exits non-zero on any FAIL.
 //
-// Usage: node scripts/verify-deployment.ts [--origin <url>]
-//   --origin  Worker origin (default: the one saved in splitmind.local.json by scripts/deploy.ts).
+// Usage: node scripts/verify-deployment.ts [--origin <url>] [--trust-origin]
+//   --origin        Worker origin (default: the one saved in splitmind.local.json by scripts/deploy.ts).
+//   --trust-origin  Send the admin token to an --origin that differs from the saved one, without asking.
 //
 // It needs the admin token to create one temporary runtime token, which it deletes before exiting. The admin token
 // comes from SPLITMIND_ADMIN_TOKEN, or a hidden prompt; it is never printed. The temporary token is granted every
 // proxy and every action, so any refusal below comes from the deployment's own policy, not from the token.
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { allowlistedProviders, blockedActions, tokenCharsProblem } from "./deploy.ts";
+import { allowlistedProviders, blockedActions, isInteractive, tokenCharsProblem } from "./deploy.ts";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -406,16 +408,43 @@ async function promptHidden(question: string): Promise<string> {
   });
 }
 
+/** True when an origin was given and deploy saved a different one (a trailing "/" does not count as different). */
+export function originMismatch(given: string | undefined, saved: string | undefined): boolean {
+  if (!given || !saved) return false;
+  return given.replace(/\/$/, "") !== saved.replace(/\/$/, "");
+}
+
+/** Asks a yes/no question on the terminal; only "y" or "yes", in any case, is a yes. */
+async function confirm(question: string): Promise<boolean> {
+  const lines = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = await new Promise<string>((done) => lines.question(question, done));
+  lines.close();
+  return ["y", "yes"].includes(answer.trim().toLowerCase());
+}
+
 async function main(): Promise<number> {
-  const { values } = parseArgs({ options: { origin: { type: "string" } } });
-  let origin = values.origin;
-  if (!origin) {
-    const statePath = join(root, "splitmind.local.json");
-    origin = existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string }).origin : undefined;
-  }
+  const { values } = parseArgs({ options: { origin: { type: "string" }, "trust-origin": { type: "boolean" } } });
+  const statePath = join(root, "splitmind.local.json");
+  const savedRaw = existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string }).origin : undefined;
+  const saved = savedRaw?.replace(/\/$/, "");
+  const origin = values.origin ?? saved;
   if (!origin || !tokenSafeOrigin(origin)) {
     console.error("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
     return 2;
+  }
+
+  // The admin token goes to whatever origin this run names, so an origin deploy did not save needs a yes first.
+  if (!values["trust-origin"] && originMismatch(values.origin, saved)) {
+    if (!isInteractive()) {
+      console.error(
+        `verify: --origin ${origin} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`,
+      );
+      return 2;
+    }
+    if (!(await confirm(`Send the admin token to ${origin}? It is not the origin saved by deploy (${saved}). [y/N] `))) {
+      console.error("verify: not sending the admin token; nothing was checked");
+      return 2;
+    }
   }
 
   let adminToken = process.env.SPLITMIND_ADMIN_TOKEN?.trim();

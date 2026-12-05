@@ -796,6 +796,7 @@ async function main(): Promise<number> {
 
   build(template, version);
   const record = deploy();
+  let lastRecord = record;
 
   if (!state.origin) {
     const url = record && workersDevOrigin(record);
@@ -804,7 +805,7 @@ async function main(): Promise<number> {
     writeState(state);
     console.log(`==> Origin is ${url}; redeploying with it`);
     render(state);
-    deploy();
+    lastRecord = deploy();
   }
 
   console.log("==> Secrets");
@@ -823,6 +824,16 @@ async function main(): Promise<number> {
   }
   if (!/^https:\/\/[^/\s]+$/.test(state.origin)) {
     console.error("deploy: not running verify against a non-https origin");
+    console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+    return 0;
+  }
+  // Only a Worker this deploy reported (the last `wrangler deploy` of this run) gets the admin token.
+  const targets = lastRecord?.targets ?? [];
+  const origin = state.origin.replace(/\/$/, "");
+  if (!targets.some((target) => target.replace(/\/$/, "") === origin)) {
+    console.error(
+      `deploy: not running verify: ${state.origin} is not among this deploy's targets (${targets.join(", ") || "none reported"})`,
+    );
     console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
     return 0;
   }
