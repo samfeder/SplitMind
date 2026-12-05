@@ -2445,7 +2445,7 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
       expect(result.stderr).toContain(UNREADABLE_REFUSAL("cannot be read (EISDIR)", origin));
       expect(result.stderr).toContain("cannot be read");
       expect(result.stderr).not.toContain("not valid JSON");
-      expect(result.stderr).toContain(DECLINED);
+      expect(result.stderr).not.toContain(DECLINED);
       noCrash(result.stderr);
       expect(countedRequests).toEqual([]);
       expect(result.stdout + result.stderr).not.toContain(ADMIN);
