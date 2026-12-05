@@ -1,0 +1,374 @@
+SplitMind patch 0038 for OpenConnector v1.9.2. Apply after 0037.
+Upstream issue: not filed yet. Tests only: closes email-watch test gaps for patches 0035-0037 (#201).
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Fri, 4 Dec 2026 20:59:05 -0300
+Subject: [PATCH] test(email-watch): close the 0035-0037 test gaps (#201)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0129g9KhpJ7116qqDX9YCdeY
+---
+ src/server/email-watch/test-support.ts |   8 +
+ src/server/email-watch/watcher.test.ts | 301 ++++++++++++++++++++++++-
+ 2 files changed, 303 insertions(+), 6 deletions(-)
+
+diff --git a/src/server/email-watch/test-support.ts b/src/server/email-watch/test-support.ts
+index 3f03c71a..79841276 100644
+--- a/src/server/email-watch/test-support.ts
++++ b/src/server/email-watch/test-support.ts
+@@ -493,6 +493,14 @@ export async function insertCursor(
+     .run();
+ }
+ 
++/**
++ * Units one invocation of the watcher charged against its subrequest budget, computed from the runner calls it made (a
++ * different way from the watcher's own counter): 2 per Gmail run, plus 2 for every connection that made at least one
++ * run (the token-refresh reserve).
++ */
++export const charged = (calls: readonly { connectionName: string | undefined }[]): number =>
++  2 * calls.length + 2 * new Set(calls.map((call) => call.connectionName)).size;
++
+ export async function selectAll<T = Record<string, unknown>>(database: SqlDatabase, query: string): Promise<T[]> {
+   return (await database.prepare(query).all<T>()).results;
+ }
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index 33ebad62..a4d130c5 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -52,6 +52,7 @@ import {
+   OWNER_EMAIL,
+   T0,
+   authResults,
++  charged,
+   createLogCapture,
+   insertCursor,
+   insertItem,
+@@ -701,9 +702,6 @@ describe("budget: external subrequests, not only Gmail runs (#99)", () => {
+   const MIN = 60_000;
+   type Call = { connectionName: string | undefined; actionId: string };
+ 
+-  /** Units charged by a list of runner calls: 2 per run, plus 2 for every connection that made at least one run. */
+-  const charged = (calls: readonly Call[]) => 2 * calls.length + 2 * new Set(calls.map((call) => call.connectionName)).size;
+-
+   /** The units left for each connection at the moment its first run is made, in the order the connections were polled. */
+   function leftBeforeEachConnection(calls: readonly Call[]): { name: string; left: number }[] {
+     const seen = new Set<string | undefined>();
+@@ -975,8 +973,6 @@ describe("budget: a pause that made no progress keeps its place (#195)", () => {
+   const MIN = 60_000;
+   type Call = { connectionName: string | undefined; actionId: string };
+ 
+-  const charged = (calls: readonly Call[]) => 2 * calls.length + 2 * new Set(calls.map((call) => call.connectionName)).size;
+-
+   async function invoke(r: Rig): Promise<Call[]> {
+     const before = r.runner.calls.length;
+     r.clock.now += MIN;
+@@ -1142,7 +1138,6 @@ describe("an expired cursor with no budget for its profile keeps its place (#202
+   const MIN = 60_000;
+   type Call = { connectionName: string | undefined; actionId: string };
+ 
+-  const charged = (calls: readonly Call[]) => 2 * calls.length + 2 * new Set(calls.map((call) => call.connectionName)).size;
+   const callsFor = (calls: readonly Call[], name: string) => calls.filter((call) => call.connectionName === name);
+ 
+   async function invoke(r: Rig): Promise<Call[]> {
+@@ -4915,3 +4910,297 @@ describe("a long history page is read once, across invocations (#194, review rou
+     });
+   });
+ });
++
++// #201 (patch 0038): the gaps the reviews of patches 0035 to 0037 left. Every expected value below is a literal worked out
++// from the budget rules (40 units, 15 runs, 2 per run, 2 reserved per connection that runs) or the page layout, not read
++// from the watcher.
++describe("test gaps left by patches 0035 to 0037 (#201)", () => {
++  const MIN = 60_000;
++  const FETCH = "gmail.fetch_message_by_message_id";
++  const LIST = "gmail.list_history";
++  type Call = { connectionName: string | undefined; actionId: string };
++
++  const digest = (n: number): FixtureMessage => ({ from: "Digest <news@example.com>", subject: `Weekly digest ${n}` });
++  const callsFor = (calls: readonly Call[], name: string) => calls.filter((call) => call.connectionName === name);
++  const actionsFor = (calls: readonly Call[], name: string) => callsFor(calls, name).map((call) => call.actionId);
++  const idsOf = (from: number, to: number) =>
++    Array.from({ length: to - from }, (_, index) => `m0-${String(from + index + 1).padStart(4, "0")}`);
++
++  async function invoke(r: Rig): Promise<Call[]> {
++    const before = r.runner.calls.length;
++    r.clock.now += MIN;
++    await r.run();
++    return r.runner.calls.slice(before);
++  }
++
++  /**
++   * n01..n<count>, each with a cursor at history 1000 and a distinct last_run_at, oldest first, so the order is n01..;
++   * the last one reads `last`. Every idle connection ahead of it costs 4 units (reserve 2 + list 2).
++   */
++  async function connections(count: number, last: FakeMailbox): Promise<{ r: Rig; names: string[] }> {
++    const names = Array.from({ length: count }, (_, index) => `n${String(index + 1).padStart(2, "0")}`);
++    const mailboxes: Record<string, FakeMailbox> = Object.fromEntries(
++      names.map((name, index) => [name, index === count - 1 ? last : new FakeMailbox({ prefix: `m${index}` })]),
++    );
++    const r = rig(names, { mailboxes });
++    for (const [index, name] of names.entries()) {
++      const at = iso(T0 - (count - index) * MIN);
++      await insertCursor(r.db, { connection_name: name, history_id: "1000", last_run_at: at, last_success_at: at });
++    }
++    return { r, names };
++  }
++
++  /** Makes the last connection's stored connection_id what its name resolves to, so adopting an id is not a difference. */
++  async function pinConnectionId(r: Rig, name: string): Promise<void> {
++    await r.db
++      .prepare("update email_watch_cursors set connection_id = ? where connection_name = ?")
++      .bind(r.runner.fingerprintOf(name), name)
++      .run();
++  }
++
++  /** After the next list_history of `name` is answered, runs `change` once (the cursor or the page moves under a run). */
++  function afterNextList(r: Rig, name: string, change: () => Promise<void> | void): { fired: () => boolean } {
++    let done = false;
++    r.runner.afterRun = async (call) => {
++      if (done || call.actionId !== LIST || call.connectionName !== name) return;
++      done = true;
++      await change();
++    };
++    return { fired: () => done };
++  }
++
++  describe("T1: no fetch, but the pause moved to a later page", () => {
++    it.each([
++      ["page one holds only a message that is already stored", true],
++      ["page one is empty", false],
++    ] as const)(
++      "%s, and page two has no budget: the cursor saves page two's token and is stamped",
++      async (_label, stored) => {
++        // The tenth connection is reached with 4 units: reserve 2 + the list of page one, nothing left for page two.
++        const tenth = new OneRecordPagesMailbox({ prefix: "m9" });
++        const { r, names } = await connections(10, tenth);
++        const ids = [tenth.deliver(digest(1)), tenth.deliver(digest(2))];
++        tenth.pages = stored ? [[ids[0]!], [ids[1]!]] : [[], ids];
++        if (stored) await insertItem(r.db, itemRow({ id: "seen", connection_name: "n10", gmail_message_id: ids[0]! }));
++
++        const calls = await invoke(r);
++
++        expect(4 * 9 + 4).toBe(40);
++        expect(charged(calls.filter((call) => names.indexOf(String(call.connectionName)) < 9))).toBe(36);
++        expect(actionsFor(calls, "n10")).toEqual([LIST]);
++        expect(await cursorOf(r, "n10")).toMatchObject({
++          history_id: "1000",
++          page_token: "g1",
++          page_done: null,
++          catch_up: 1,
++          last_run_at: iso(r.clock.now),
++          last_success_at: iso(r.clock.now),
++        });
++      },
++    );
++  });
++
++  describe("T2: some messages finished on the same page", () => {
++    it("one record with three messages, budget out after the first fetch: the cursor is moved (stamped) and page_done is the first message", async () => {
++      // Eight idle connections cost 32; the ninth is reached with 8: reserve 2 + list 2, the page of 3 does not fit in
++      // the 2 runs left so it is read again (2), one fetch (2) fits and the next has no budget. The record is one
++      // record, so the re-listing returns all three messages and there is no next page: the pause stays on page one.
++      const ninth = new OneRecordPagesMailbox({ prefix: "m8" });
++      const { r, names } = await connections(9, ninth);
++      const ids = [1, 2, 3].map((n) => ninth.deliver(digest(n)));
++      ninth.pages = [ids];
++
++      const calls = await invoke(r);
++
++      expect(40 - charged(calls.filter((call) => names.indexOf(String(call.connectionName)) < 8))).toBe(8);
++      expect(actionsFor(calls, "n09")).toEqual([LIST, LIST, FETCH]);
++      expect(await cursorOf(r, "n09")).toMatchObject({
++        history_id: "1000",
++        page_token: null,
++        page_done: ids[0],
++        catch_up: 1,
++        last_run_at: iso(r.clock.now),
++        last_success_at: iso(r.clock.now),
++      });
++    });
++  });
++
++  describe("T3: the connection that was starved goes back to the tail once it progresses", () => {
++    it("served first with a backlog it fetches 13 messages, is stamped now, and is polled last in the next invocation", async () => {
++      const { r, names } = await connections(10, new FakeMailbox({ prefix: "m9" }));
++      const tenth = r.mailboxes.n10!;
++      tenth.deliver(failed("Deployment failed for the first one"));
++      const stamp = (await cursorOf(r, "n10"))!.last_run_at;
++
++      // Invocation 1: n10 is reached with 4 units, lists and pauses without progress; it keeps its place.
++      const first = await invoke(r);
++      expect(actionsFor(first, "n10")).toEqual([LIST]);
++      expect(await cursorOf(r, "n10")).toMatchObject({ catch_up: 1, last_run_at: stamp });
++
++      // 30 more arrive. Invocation 2: n10 is first. 15 runs: the list, a re-list sized for the budget (13) and 13 fetches.
++      for (let index = 0; index < 30; index += 1) tenth.deliver(failed(`Deployment failed for backlog ${index}`));
++      const second = await invoke(r);
++
++      expect(second).toHaveLength(15);
++      expect(second.every((call) => call.connectionName === "n10")).toBe(true);
++      expect(second.filter((call) => call.actionId === FETCH)).toHaveLength(13);
++      expect(await cursorOf(r, "n10")).toMatchObject({
++        history_id: "1000",
++        // 13 messages finished, so the pause is on page two (p13), where nothing is finished yet.
++        page_token: "p13",
++        page_done: null,
++        catch_up: 1,
++        last_run_at: iso(r.clock.now),
++        last_success_at: iso(r.clock.now),
++      });
++
++      // Invocation 3: the others (stamped in invocation 1, run none in invocation 2) are older, so n10 is last.
++      const third = await invoke(r);
++      expect(third[0]!.connectionName).toBe(names[0]);
++      expect(third[third.length - 1]!.connectionName).toBe("n10");
++    });
++  });
++
++  describe("T4: a shorter re-listing that has a next page but is not a prefix of the full listing is read whole", () => {
++    /**
++     * 10 records of 4 messages, then a large and a small budget as in the #194 round 2 tests: the first invocation
++     * finishes m0-0013 (the first message of record 3); the second lists the page in full (it holds the done id) and has
++     * 4 runs left, so the page is read again with 3 records (12 raw ids, one record short of the done id's record). Between
++     * the two listings the page shifts left by one record (the first record is gone), so the re-listing is not a prefix of
++     * the full one although it has a next page and 12 ids, and the done id moves into it or out of the page.
++     */
++    const ways: [string, (mailbox: RecordPagesMailbox, ids: string[]) => void, number][] = [
++      [
++        "the done message is on it but now labelled SPAM",
++        (mailbox, ids) => {
++          mailbox.records = mailbox.records.slice(1);
++          mailbox.labels[ids[12]!] = ["SPAM"];
++        },
++        13,
++      ],
++      [
++        "the done message's record is gone",
++        (mailbox) => {
++          mailbox.records = mailbox.records.filter((_record, index) => index !== 0 && index !== 3);
++        },
++        16,
++      ],
++    ];
++
++    it.each(ways)("%s: no message is skipped unread and the cursor reaches the end", async (_label, change, firstUnreadIndex) => {
++      const work = new RecordPagesMailbox({ prefix: "m0" });
++      const busy = new FakeMailbox({ prefix: "b" });
++      const r = rig(["busy", "work"], { mailboxes: { busy, work } });
++      await seed(r);
++      const ids = Array.from({ length: 40 }, (_, index) => work.deliver(digest(index)));
++      work.records = Array.from({ length: 10 }, (_, index) => ids.slice(index * 4, index * 4 + 4));
++      const fetchedBy = (calls: readonly { connectionName: string | undefined; actionId: string; input?: Record<string, unknown> }[]) =>
++        calls.filter((call) => call.actionId === FETCH && call.connectionName === "work").map((call) => String(call.input!.messageId));
++      const orderFor = async (oldestFirst: string[]) => {
++        for (const [index, name] of oldestFirst.entries()) {
++          await r.db
++            .prepare("update email_watch_cursors set last_run_at = ? where connection_name = ?")
++            .bind(iso(T0 - (oldestFirst.length - index) * 1000), name)
++            .run();
++        }
++      };
++      const runOnce = async (oldestFirst: string[]) => {
++        await orderFor(oldestFirst);
++        const mark = r.runner.calls.length;
++        r.clock.now += MIN;
++        await r.run();
++        return fetchedBy(r.runner.calls.slice(mark));
++      };
++
++      expect(await runOnce(["work", "busy"])).toEqual(idsOf(0, 13));
++      for (let index = 0; index < 9; index += 1) busy.deliver(digest(100 + index));
++      const watch = afterNextList(r, "work", () => change(work, ids));
++      const all = [...idsOf(0, 13), ...(await runOnce(["busy", "work"]))];
++      expect(watch.fired()).toBe(true);
++      for (let invocation = 0; invocation < 8 && (await cursorOf(r, "work"))!.history_id !== "1040"; invocation += 1) {
++        all.push(...(await runOnce(["work", "busy"])));
++      }
++
++      expect(await cursorOf(r, "work")).toMatchObject({ history_id: "1040", page_token: null, page_done: null });
++      // Every message that is still in the history after the done one (ids are m0-0001.. in delivery order).
++      const unread = ids.slice(firstUnreadIndex).filter((id) => !all.includes(id));
++      expect(unread).toEqual([]);
++    });
++  });
++
++  describe("T5: an expired cursor mid-pagination without budget for its profile", () => {
++    it("starting with catch_up 0, page_token p20 and a page_done: the row is the old row with catch_up 1", async () => {
++      const tenth = new FakeMailbox({ prefix: "m9" });
++      const { r } = await connections(10, tenth);
++      tenth.deliver(failed("Deployment failed for before-gap"));
++      tenth.expireHistory();
++      await r.db
++        .prepare("update email_watch_cursors set page_token = 'p20', page_done = 'm9-0007', catch_up = 0, connection_id = ? where connection_name = 'n10'")
++        .bind(r.runner.fingerprintOf("n10"))
++        .run();
++      const before = (await cursorOf(r, "n10"))!;
++      expect(before).toMatchObject({ page_token: "p20", page_done: "m9-0007", catch_up: 0 });
++
++      const calls = await invoke(r);
++
++      expect(actionsFor(calls, "n10")).toEqual([LIST]);
++      expect(await cursorOf(r, "n10")).toEqual({ ...before, catch_up: 1 });
++      expect(await itemsOf(r, "connection_name = 'n10'")).toHaveLength(0);
++    });
++  });
++
++  describe("T6: an overlapping invocation moved the cursor before this one's markCatchUp", () => {
++    /** The tenth connection with one new message is reached with 4 units: it lists, cannot fetch, and calls markCatchUp. */
++    async function starvedTenth() {
++      const { r } = await connections(10, new FakeMailbox({ prefix: "m9" }));
++      r.mailboxes.n10!.deliver(failed("Deployment failed for the overlap"));
++      await pinConnectionId(r, "n10");
++      return r;
++    }
++
++    it.each([
++      ["history_id", "update email_watch_cursors set history_id = '1005' where connection_name = 'n10'"],
++      ["page_token", "update email_watch_cursors set page_token = 'p20' where connection_name = 'n10'"],
++      ["page_done", "update email_watch_cursors set page_done = 'm9-0002' where connection_name = 'n10'"],
++    ])("%s changed by another invocation: the row keeps the other invocation's values, catch_up 0 included", async (_column, sql) => {
++      const r = await starvedTenth();
++      let moved: Record<string, any> | undefined;
++      const hook = afterNextList(r, "n10", async () => {
++        await r.db.prepare(sql).run();
++        moved = (await cursorOf(r, "n10"))!;
++      });
++
++      const calls = await invoke(r);
++
++      expect(hook.fired()).toBe(true);
++      expect(actionsFor(calls, "n10")).toEqual([LIST]);
++      expect(moved).toMatchObject({ catch_up: 0 });
++      expect(await cursorOf(r, "n10")).toEqual(moved);
++    });
++
++    it("a second watcher resets the connection while the first is held: the row is the one the second left, catch_up 0 included", async () => {
++      const r = await starvedTenth();
++      const other = secondWatcher(r);
++      const hook = afterNextList(r, "n10", async () => {
++        // Gmail drops the history after this invocation's list; the other invocation finds it gone and resets the cursor.
++        r.mailboxes.n10!.expireHistory();
++        r.clock.now += MIN;
++        await other.run();
++      });
++
++      const calls = await invoke(r);
++
++      expect(hook.fired()).toBe(true);
++      // This invocation's list, then the other invocation's list (404) and its get_profile (the runner is shared).
++      expect(actionsFor(calls, "n10")).toEqual([LIST, LIST, "gmail.get_profile"]);
++      expect(await cursorOf(r, "n10")).toMatchObject({
++        history_id: "1001",
++        page_token: null,
++        page_done: null,
++        catch_up: 0,
++        last_run_at: iso(r.clock.now),
++      });
++      expect(await itemsOf(r, "connection_name = 'n10'")).toHaveLength(1);
++    });
++  });
++});
+-- 
+2.34.1
+
