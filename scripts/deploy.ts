@@ -198,9 +198,10 @@ function ensureLoggedIn(): void {
       wrangler(["whoami", "--json"]);
       return true;
     } catch (error) {
-      // wrangler could not be found: that is not a login problem.
-      if ((error as Error).message.startsWith("could not start wrangler")) throw error;
-      return false;
+      // Only a wrangler that ran and said no is a login problem. Anything else (not found, ENOBUFS, a timeout) is
+      // rethrown so the message shows what happened.
+      if (/failed \(exit \d+\)/.test((error as Error).message)) return false;
+      throw error;
     }
   };
   if (whoami()) return;
@@ -218,9 +219,18 @@ function ensureLoggedIn(): void {
   if (!whoami()) throw new Error("still not logged in to Cloudflare after wrangler login");
 }
 
+const MIN_SECRET_PREFIX = 4;
+const MAX_FORWARDED_STDERR = 64 * 1024;
+
+/** Replaces the secret, and a cut-off start of it at the very end of the output, with [redacted]. */
 function redact(output: string | null | undefined, secret: string | undefined): string {
   const text = output ?? "";
-  return secret ? text.split(secret).join("[redacted]") : text;
+  if (!secret) return text;
+  const whole = text.split(secret).join("[redacted]");
+  for (let length = Math.min(secret.length - 1, whole.length); length >= MIN_SECRET_PREFIX; length--) {
+    if (whole.endsWith(secret.slice(0, length))) return `${whole.slice(0, whole.length - length)}[redacted]`;
+  }
+  return whole;
 }
 
 function wrangler(
@@ -242,8 +252,14 @@ function wrangler(
   }
   if (result.error) {
     // wrangler started and then failed (EPIPE, ENOBUFS, ETIMEDOUT): not a bootstrap problem. The message names only
-    // the code, never the input, and any output is redacted like the non-zero exit path below.
-    if (!options.interactive) process.stderr.write(redact(result.stderr, options.input));
+    // the code, never the input. The output may end mid-secret, so with input it is withheld, not redacted.
+    if (!options.interactive) {
+      if (options.input !== undefined) {
+        process.stderr.write("    (wrangler's output was withheld because it may hold the secret)\n");
+      } else {
+        process.stderr.write((result.stderr ?? "").slice(-MAX_FORWARDED_STDERR));
+      }
+    }
     throw new Error(`wrangler ${args.slice(0, 3).join(" ")} failed (${code ?? "unknown error"})`);
   }
   if (result.status !== 0) {
@@ -672,14 +688,15 @@ function putGenerated(name: string, value: string): void {
   try {
     putSecret(name, value);
   } catch (error) {
-    // wrangler never started: keep its hint (it names the command, not the value).
+    // wrangler could not be found or run: keep its hint (it names the command, not the value).
     if ((error as Error).message.startsWith("could not start wrangler")) throw error;
+    const failure = /failed \([^)]*\)/.exec((error as Error).message)?.[0] ?? "failed";
     const rotate =
       name === "OOMOL_CONNECT_ADMIN_TOKEN"
         ? " If a re-run says the secrets are all set, the put may have landed anyway: rotate the admin token (docs/security.md#rotate-the-admin-token)."
         : "";
     throw new Error(
-      `the ${name === "OOMOL_CONNECT_ADMIN_TOKEN" ? "admin token" : "encryption key"} was not set (wrangler secret put ${name} failed). ` +
+      `the ${name === "OOMOL_CONNECT_ADMIN_TOKEN" ? "admin token" : "encryption key"} was not set (wrangler secret put ${name} ${failure}). ` +
         "Re-run deploy: it generates a new value for each secret that is still missing and keeps the ones already set." +
         rotate,
     );
