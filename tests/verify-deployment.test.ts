@@ -2647,3 +2647,215 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
     });
   });
 });
+
+// #221 item 5: verify() marks a FAILED check `authFailure: true` only when it failed because a just-set secret was refused:
+// the admin create answered 401 or 403; a request that carried the temporary runtime token answered 401 (a 403 there is a
+// policy answer); a guardrail request with the admin token answered 401 or 403, or with the runtime token 401. deploy
+// retries only when every failed check is marked. Passed checks, anonymous or static checks and the delete are never marked.
+describe("verify() marks authentication refusals of a just-set secret as authFailure (#221 item 5)", () => {
+  type Who = "none" | "admin" | "runtime";
+  type Req = { method: string; path: string; who: Who };
+  type Answer = { status: number; errorCode?: string };
+
+  const CREATE = "create a temporary runtime token (admin token accepted)";
+  const DELETED = "temporary runtime token deleted";
+  const CSP = "the setup page has a strict Content-Security-Policy";
+  const ANON_MCP = "POST /mcp without a token is refused";
+  const NOTION = { service: "notion", connectionName: "notion_a", default: false, profile: { accountId: "bot-A" } };
+  const UNNAMED = "unnamed notion write is refused (MCP execute_action, no connectionName)";
+  const NAMED = 'notion write to connectionName "default" is refused';
+
+  // Read through a cast so these tests compile and fail on the missing field, not on the type, before it exists.
+  const flag = (check: object) => (check as { authFailure?: true }).authFailure;
+
+  /** verify() against the stand-in Worker, with `answer` overriding the answer to any request it names (undefined = pass through). */
+  async function checksWith(answer: (request: Req) => Answer | undefined, behaviour: Partial<Behaviour> = {}) {
+    const origin = await startWorker({ proxyOpen: false, ...behaviour });
+    const real = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const header = new Headers(init?.headers).get("authorization");
+      const who: Who = header === `Bearer ${ADMIN}` ? "admin" : header === `Bearer ${RUNTIME}` ? "runtime" : "none";
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      const forced = answer({ method: init?.method ?? "GET", path: url.pathname, who });
+      if (!forced) return real(input, init);
+      return new Response(JSON.stringify({ errorCode: forced.errorCode ?? "unauthorized" }), {
+        status: forced.status,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    return verifyDeployment(origin, ADMIN);
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Asserts which checks failed and, of those, which carry authFailure: true. A passed check never carries it. */
+  function expectFlags(checks: Awaited<ReturnType<typeof checksWith>>, flagged: (string | RegExp)[], unflagged: (string | RegExp)[]): void {
+    const matchesName = (name: string, wanted: string | RegExp) => (typeof wanted === "string" ? name === wanted : wanted.test(name));
+    for (const check of checks.filter((each) => each.ok)) expect(flag(check), `passed check "${check.name}"`).toBeUndefined();
+    const failed = checks.filter((each) => !each.ok);
+    const markedNames = failed.filter((each) => flag(each) === true).map((each) => each.name);
+    const unmarkedNames = failed.filter((each) => flag(each) === undefined).map((each) => each.name);
+    expect(failed.length, `failed: ${failed.map((each) => each.name).join(" | ")}`).toBe(markedNames.length + unmarkedNames.length);
+    for (const wanted of flagged) expect(markedNames.some((name) => matchesName(name, wanted)), `${String(wanted)} should be marked authFailure; marked: ${markedNames.join(" | ")}`).toBe(true);
+    for (const wanted of unflagged) expect(unmarkedNames.some((name) => matchesName(name, wanted)), `${String(wanted)} should fail unmarked; unmarked: ${unmarkedNames.join(" | ")}`).toBe(true);
+    expect(markedNames.length, `marked: ${markedNames.join(" | ")}`).toBeGreaterThanOrEqual(flagged.length);
+    expect(markedNames.length, `marked: ${markedNames.join(" | ")}`).toBeLessThanOrEqual(flagged.length);
+    expect(unmarkedNames.length, `unmarked: ${unmarkedNames.join(" | ")}`).toBe(unflagged.length);
+  }
+
+  it("a clean run has no authFailure on any check (control)", async () => {
+    const checks = await checksWith(() => undefined);
+
+    expect(checks).toHaveLength(28);
+    expect(checks.filter((check) => !check.ok)).toEqual([]);
+    for (const check of checks) expect(flag(check), check.name).toBeUndefined();
+  });
+
+  describe("the admin create (the temporary-token request)", () => {
+    for (const status of [401, 403]) {
+      it(`${status} marks it authFailure: true, and only it`, async () => {
+        const checks = await checksWith((request) => (request.method === "POST" && request.path === "/api/runtime-tokens" ? { status } : undefined));
+
+        expectFlags(checks, [CREATE], []);
+        expect(checks.find((check) => check.name === CREATE)?.ok).toBe(false);
+      });
+    }
+
+    it("a 500 is not an authentication refusal: not marked", async () => {
+      const checks = await checksWith((request) => (request.method === "POST" && request.path === "/api/runtime-tokens" ? { status: 500, errorCode: "internal" } : undefined));
+
+      expectFlags(checks, [], [CREATE]);
+    });
+  });
+
+  describe("requests that carry the temporary runtime token", () => {
+    const providers = (request: Req) => request.who === "runtime" && request.path === "/v1/providers";
+
+    it("401 on the providers list marks that check", async () => {
+      const checks = await checksWith((request) => (providers(request) ? { status: 401 } : undefined));
+
+      expectFlags(checks, [/^only .* are offered$/], []);
+    });
+
+    it("403 on the providers list is a policy answer: failed, not marked", async () => {
+      const checks = await checksWith((request) => (providers(request) ? { status: 403, errorCode: "forbidden" } : undefined));
+
+      expectFlags(checks, [], [/^only .* are offered$/]);
+    });
+
+    it("401 on a raw proxy marks that service's check; 403 with another code does not", async () => {
+      const proxy = (request: Req) => request.who === "runtime" && request.path === "/v1/proxy/slack";
+
+      expectFlags(await checksWith((request) => (proxy(request) ? { status: 401 } : undefined)), ["raw slack proxy is blocked by deployment policy"], []);
+      expectFlags(await checksWith((request) => (proxy(request) ? { status: 403, errorCode: "forbidden" } : undefined)), [], ["raw slack proxy is blocked by deployment policy"]);
+    });
+
+    it("401 on the out-of-allowlist action and on the allowlisted one marks both; 403 on the first does not", async () => {
+      const outside = (request: Req) => request.who === "runtime" && request.path === "/v1/actions/github.get_current_user";
+      const inside = (request: Req) => request.who === "runtime" && request.path === "/v1/actions/notion.search";
+
+      expectFlags(
+        await checksWith((request) => (outside(request) || inside(request) ? { status: 401 } : undefined)),
+        ["an action outside the allowlist is refused", "an allowlisted action is not refused by policy"],
+        [],
+      );
+      expectFlags(await checksWith((request) => (outside(request) ? { status: 403, errorCode: "forbidden" } : undefined)), [], ["an action outside the allowlist is refused"]);
+    });
+
+    it("401 on the blocked actions marks that check; 403 does not", async () => {
+      const blocked = (request: Req) => request.who === "runtime" && request.path.startsWith("/v1/actions/gmail.");
+
+      expectFlags(await checksWith((request) => (blocked(request) ? { status: 401 } : undefined)), [/^the \d+ blocked action\(s\) are refused by policy$/], []);
+      expectFlags(await checksWith((request) => (blocked(request) ? { status: 403, errorCode: "forbidden" } : undefined)), [], [/^the \d+ blocked action\(s\) are refused by policy$/]);
+    });
+
+    it("marks per check, not per run: a refused providers list and a missing CSP in one run mark only the first", async () => {
+      const checks = await checksWith((request) => (providers(request) ? { status: 401 } : undefined), { noCsp: true });
+
+      expectFlags(checks, [/^only .* are offered$/], [CSP]);
+    });
+  });
+
+  describe("the guardrail checks", () => {
+    const connections = (request: Req) => request.who === "admin" && request.method === "GET" && request.path === "/api/connections";
+    const NO_DEFAULT = /^no default \w+ connection$/;
+
+    for (const status of [401, 403]) {
+      it(`${status} on the admin's connection list marks every service's check`, async () => {
+        const checks = await checksWith((request) => (connections(request) ? { status } : undefined));
+
+        const failed = checks.filter((check) => !check.ok);
+        expect(failed.length).toBeGreaterThanOrEqual(2);
+        for (const check of failed) expect(check.name).toMatch(NO_DEFAULT);
+        for (const check of failed) expect(flag(check), check.name).toBe(true);
+        expectFlags(checks, failed.map((check) => check.name), []);
+      });
+    }
+
+    it("a 500 on the connection list fails the same checks without marking them", async () => {
+      const checks = await checksWith((request) => (connections(request) ? { status: 500, errorCode: "internal" } : undefined));
+
+      const failed = checks.filter((check) => !check.ok);
+      expect(failed.length).toBeGreaterThanOrEqual(2);
+      for (const check of failed) expect(check.name).toMatch(NO_DEFAULT);
+      expectFlags(checks, [], failed.map((check) => check.name));
+    });
+
+    it("401 on the MCP writes made with the runtime token marks both write checks; 403 marks neither", async () => {
+      const write = (request: Req) => request.who === "runtime" && request.method === "POST" && request.path === "/mcp";
+
+      expectFlags(await checksWith((request) => (write(request) ? { status: 401 } : undefined), { connections: [NOTION] }), [UNNAMED, NAMED], []);
+      expectFlags(await checksWith((request) => (write(request) ? { status: 403, errorCode: "forbidden" } : undefined), { connections: [NOTION] }), [], [UNNAMED, NAMED]);
+    });
+  });
+
+  describe("never marked", () => {
+    for (const status of [401, 403, 500]) {
+      it(`the delete of the temporary runtime token answering ${status}`, async () => {
+        const checks = await checksWith((request) => (request.method === "DELETE" ? { status, errorCode: "x" } : undefined));
+
+        expect(checks.find((check) => check.name === DELETED)?.ok).toBe(false);
+        expectFlags(checks, [], [DELETED]);
+      });
+    }
+
+    for (const status of [401, 403]) {
+      it(`anonymous checks failing with ${status}: health, the pages, discovery, registration, the OAuth probes`, async () => {
+        const checks = await checksWith((request) => (request.who === "none" ? { status } : undefined));
+
+        const failed = checks.filter((check) => !check.ok).map((check) => check.name);
+        expect(failed).toEqual(
+          expect.arrayContaining([
+            'GET /health returns {"ok":true}',
+            "the account setup page is served at /setup/",
+            "the privacy policy is served at /privacy/",
+            "OAuth discovery names this origin as issuer",
+            "a client with a non-Claude redirect URI can't register",
+          ]),
+        );
+        expect(failed.length).toBeGreaterThanOrEqual(7);
+        expectFlags(checks, [], failed);
+      });
+    }
+
+    it("anonymous /mcp accepted", async () => {
+      const checks = await checksWith((request) => (request.who === "none" && request.path === "/mcp" ? { status: 200 } : undefined));
+
+      expectFlags(checks, [], [ANON_MCP]);
+    });
+
+    it("a static page without its CSP", async () => {
+      const checks = await checksWith(() => undefined, { noCsp: true });
+
+      expectFlags(checks, [], [CSP]);
+    });
+
+    it("a refused registration check (an open registration)", async () => {
+      const checks = await checksWith(() => undefined, { registrationOpen: true });
+
+      expectFlags(checks, [], ["a client with a non-Claude redirect URI can't register"]);
+    });
+  });
+});
