@@ -414,10 +414,14 @@ export function originMismatch(given: string | undefined, saved: string | undefi
   return given.replace(/\/$/, "") !== saved.replace(/\/$/, "");
 }
 
-/** Asks a yes/no question on the terminal; only "y" or "yes", in any case, is a yes. */
+/** Asks a yes/no question on the terminal. Only "y" or "yes", in any case, is a yes; ^D, ^C and a closed stdin are no. */
 async function confirm(question: string): Promise<boolean> {
   const lines = createInterface({ input: process.stdin, output: process.stdout });
-  const answer = await new Promise<string>((done) => lines.question(question, done));
+  const answer = await new Promise<string>((done) => {
+    lines.question(question, done);
+    lines.on("close", () => done(""));
+    lines.on("SIGINT", () => done(""));
+  });
   lines.close();
   return ["y", "yes"].includes(answer.trim().toLowerCase());
 }
@@ -425,25 +429,39 @@ async function confirm(question: string): Promise<boolean> {
 async function main(): Promise<number> {
   const { values } = parseArgs({ options: { origin: { type: "string" }, "trust-origin": { type: "boolean" } } });
   const statePath = join(root, "splitmind.local.json");
-  const savedRaw = existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string }).origin : undefined;
-  const saved = savedRaw?.replace(/\/$/, "");
+  const savedState = existsSync(statePath)
+    ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string; lastTargets?: string[] })
+    : undefined;
+  const saved = savedState?.origin?.replace(/\/$/, "");
   const origin = values.origin ?? saved;
   if (!origin || !tokenSafeOrigin(origin)) {
     console.error("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
     return 2;
   }
 
-  // The admin token goes to whatever origin this run names, so an origin deploy did not save needs a yes first.
-  if (!values["trust-origin"] && originMismatch(values.origin, saved)) {
-    if (!isInteractive()) {
-      console.error(
-        `verify: --origin ${origin} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`,
-      );
-      return 2;
+  // The admin token goes to whatever origin this run names, so an origin that is not this deploy's needs a yes first.
+  // Either the origin was typed and differs from the saved one, or the saved one is not among the last deploy's targets.
+  if (!values["trust-origin"]) {
+    const lastTargets = savedState?.lastTargets;
+    let refusal: string | undefined;
+    let question: string | undefined;
+    if (originMismatch(values.origin, saved)) {
+      refusal = `verify: --origin ${origin} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
+      question = `Send the admin token to ${origin}? It is not the origin saved by deploy (${saved}). [y/N] `;
+    } else if (!values.origin && saved && lastTargets && !lastTargets.some((target) => target.replace(/\/$/, "") === saved)) {
+      const listed = lastTargets.join(", ") || "none";
+      refusal = `verify: ${origin} was not among the last deploy's targets (${listed}); pass --origin <host> or --trust-origin`;
+      question = `Send the admin token to ${origin}? The last deploy did not report it as one of its targets (${listed}). [y/N] `;
     }
-    if (!(await confirm(`Send the admin token to ${origin}? It is not the origin saved by deploy (${saved}). [y/N] `))) {
-      console.error("verify: not sending the admin token; nothing was checked");
-      return 2;
+    if (refusal && question) {
+      if (!isInteractive()) {
+        console.error(refusal);
+        return 2;
+      }
+      if (!(await confirm(question))) {
+        console.error("verify: not sending the admin token; nothing was checked");
+        return 2;
+      }
     }
   }
 

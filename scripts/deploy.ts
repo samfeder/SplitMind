@@ -66,6 +66,8 @@ export interface DeployState {
   d1: { name: string; id: string };
   kv: { transit: { title: string; id: string }; oauth: { title: string; id: string } };
   origin?: string;
+  /** The targets wrangler reported for the last deploy, in its order. `npm run verify` checks the origin against them. */
+  lastTargets?: string[];
 }
 
 export interface RenderValues {
@@ -814,6 +816,8 @@ async function main(): Promise<number> {
   build(template, version);
   const record = deploy();
   let lastRecord = record;
+  state.lastTargets = record?.targets ?? [];
+  writeState(state);
 
   if (!state.origin) {
     const url = record && workersDevOrigin(record);
@@ -823,6 +827,8 @@ async function main(): Promise<number> {
     console.log(`==> Origin is ${url}; redeploying with it`);
     render(state);
     lastRecord = deploy();
+    state.lastTargets = lastRecord?.targets ?? [];
+    writeState(state);
   }
 
   console.log("==> Secrets");
@@ -851,7 +857,11 @@ async function main(): Promise<number> {
     console.error(
       `deploy: not running verify: ${state.origin} is not among this deploy's targets (${targets.join(", ") || "none reported"})`,
     );
-    console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+    // Not a bare `npm run verify`: that would offer the token to the origin refused above.
+    const reported = lastRecord && workersDevOrigin(lastRecord);
+    console.log(
+      `==> Deployed. To check it, run npm run verify -- --origin ${reported ?? "https://<the host your Worker answers on>"}`,
+    );
     return 0;
   }
   const tokenProblem = tokenCharsProblem(adminToken);
