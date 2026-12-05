@@ -3530,6 +3530,9 @@ describe("sameOriginUrl and request refuse a URL that leaves the origin (#1506 G
     ["http://127.0.0.1:1/x", LOOPBACK, "http://127.0.0.1:1"],
     ["//evil.example/x", LOOPBACK, "http://evil.example"],
     ["http://splitmind.example/x", HTTPS, "http://splitmind.example"],
+    // Lookalikes that a prefix check on the href would let through: userinfo, and a longer host that starts with the origin.
+    ["https://splitmind.example@evil.example/x", HTTPS, "https://evil.example"],
+    ["https://splitmind.example.evil/x", HTTPS, "https://splitmind.example.evil"],
   ];
 
   for (const [path, origin, resolved] of ESCAPES) {
@@ -3556,6 +3559,40 @@ describe("sameOriginUrl and request refuse a URL that leaves the origin (#1506 G
 
       expect(url).toBeInstanceOf(URL);
       expect(url.href).toBe(href);
+    });
+  }
+
+  // #1506 G2: an opaque expected origin ("null") would equal an opaque resolved one, so the guard refuses it itself and does
+  // not rely on originProblem having run first. The message never echoes the origin.
+  const OPAQUE = "refusing to send: the origin is not an http(s) origin";
+  const OPAQUE_CASES: [string, string][] = [
+    ["/x", "file:///tmp/x"],
+    ["//evil.example/x", "foo:bar"],
+    ["/x", "data:text/plain,hello"],
+  ];
+
+  for (const [path, origin] of OPAQUE_CASES) {
+    it(`sameOriginUrl(${JSON.stringify(path)}, ${origin}) throws '${OPAQUE}' (#1506 G2)`, () => {
+      const sameOriginUrl = exported<SameOriginUrl>("sameOriginUrl");
+
+      expect(() => sameOriginUrl(path, origin)).toThrow(new Error(OPAQUE));
+    });
+  }
+
+  for (const [path, origin] of OPAQUE_CASES) {
+    it(`request(${origin}, GET, ${JSON.stringify(path)}, token) rejects with the opaque-origin message, fetch 0 times, no token in it (#1506 G2)`, async () => {
+      const request = exported<Request>("request");
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+      const error = await request(origin, "GET", path, TOKEN).then(
+        () => undefined,
+        (caught: unknown) => caught as Error,
+      );
+
+      expect(error, "request should have rejected").toBeInstanceOf(Error);
+      expect(error!.message).toBe(OPAQUE);
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+      expect(String(error) + (error!.stack ?? "")).not.toContain(TOKEN);
     });
   }
 
