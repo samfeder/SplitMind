@@ -3971,6 +3971,101 @@ describe("a token-bearing fetch never follows a redirect (#1513)", () => {
     });
   });
 
+  // R5/R6: a 3xx answer carries no usable body or header, whatever it says. These answers are crafted to look like the answer
+  // each check wants (the blocked code, an ok:false MCP result, the CSP header), so only ignoring the 3xx makes the check fail.
+  describe("a 3xx with a crafted body or header still fails its check (R5, R6)", () => {
+    type Who = "none" | "admin" | "runtime";
+    const NOTION = { service: "notion", connectionName: "notion_a", default: false, profile: { accountId: "bot-A" } };
+    const WRITE_CHECKS = [
+      "unnamed notion write is refused (MCP execute_action, no connectionName)",
+      'notion write to connectionName "default" is refused',
+    ];
+    const flag = (check: object) => (check as { authFailure?: true }).authFailure;
+
+    /** verify() against the stand-in Worker; `crafted` may answer a request with its own Response (a 3xx the test built). */
+    async function checksCrafted(crafted: (request: { method: string; path: string; who: Who }) => Response | undefined, connections: object[] = []) {
+      vi.restoreAllMocks();
+      const origin = await startWorker({ proxyOpen: false, connections: connections as never });
+      const real = globalThis.fetch;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const header = new Headers(init?.headers).get("authorization");
+        const who: Who = header === `Bearer ${ADMIN}` ? "admin" : header === `Bearer ${RUNTIME}` ? "runtime" : "none";
+        const url = new URL(String(input instanceof Request ? input.url : input));
+        return crafted({ method: init?.method ?? "GET", path: url.pathname, who }) ?? real(input, init);
+      });
+      return verifyDeployment(origin, ADMIN);
+    }
+
+    for (const status of [301, 307, 308]) {
+      it(`${status} with body {"errorCode":"action_blocked"} on every blocked action fails the blocked-actions check, naming ${status}, unmarked (#1513 R5)`, async () => {
+        const checks = await checksCrafted((request) =>
+          request.who === "runtime" && request.path.startsWith("/v1/actions/gmail.")
+            ? new Response('{"errorCode":"action_blocked"}', { status, headers: { "content-type": "application/json" } })
+            : undefined,
+        );
+
+        const bad = checks.filter((check) => !check.ok);
+        expect(bad).toHaveLength(1);
+        expect(bad[0]!.name).toMatch(/^the \d+ blocked action\(s\) are refused by policy$/);
+        expect(bad[0]!.detail).toContain(`gmail.stop_watch=${status} redirect, not followed`);
+        expect(flag(bad[0]!)).toBeUndefined();
+      });
+    }
+
+    it("a 307 with action_blocked on only ONE blocked action still fails the check (the others are real answers) (#1513 R5)", async () => {
+      const checks = await checksCrafted((request) =>
+        request.who === "runtime" && request.path === "/v1/actions/gmail.stop_watch"
+          ? new Response('{"errorCode":"action_blocked"}', { status: 307, headers: { "content-type": "application/json" } })
+          : undefined,
+      );
+
+      const bad = checks.filter((check) => !check.ok);
+      expect(bad.map((check) => check.name)).toEqual([expect.stringMatching(/^the \d+ blocked action\(s\) are refused by policy$/)]);
+      expect(bad[0]!.detail).toContain(`gmail.stop_watch=307 redirect, not followed`);
+      expect(flag(bad[0]!)).toBeUndefined();
+    });
+
+    const RESULT = { result: { structuredContent: { ok: false, error: { code: "connection_not_found" } } }, jsonrpc: "2.0", id: 1 };
+    const BODIES: [string, string, string][] = [
+      ["an SSE body", "text/event-stream", `event: message\ndata: ${JSON.stringify(RESULT)}\n\n`],
+      ["a bare JSON body", "application/json", JSON.stringify(RESULT)],
+    ];
+    for (const [label, type, body] of BODIES) {
+      for (const status of [302, 307]) {
+        it(`${status} on /mcp with ${label} (ok:false, connection_not_found) fails both MCP write checks, unmarked (#1513 R5)`, async () => {
+          const checks = await checksCrafted(
+            (request) => (request.who === "runtime" && request.path === "/mcp" ? new Response(body, { status, headers: { "content-type": type } }) : undefined),
+            [NOTION],
+          );
+
+          expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual(WRITE_CHECKS);
+          for (const check of checks) expect(flag(check), check.name).toBeUndefined();
+        });
+      }
+    }
+
+    const CSP = "default-src 'none'; script-src 'self'; frame-ancestors 'none'";
+    for (const status of [301, 307, 399]) {
+      it(`${status} on /setup/ carrying the CSP header fails the CSP check as well as the page check, unmarked (#1513 R6)`, async () => {
+        const checks = await checksCrafted((request) =>
+          request.path === "/setup/" ? new Response("<h1>Connect your accounts</h1>", { status, headers: { "content-security-policy": CSP, "content-type": "text/html" } }) : undefined,
+        );
+
+        const bad = checks.filter((check) => !check.ok);
+        expect(bad.map((check) => check.name)).toEqual(["the account setup page is served at /setup/", "the setup page has a strict Content-Security-Policy"]);
+        for (const check of checks) expect(flag(check), check.name).toBeUndefined();
+      });
+    }
+
+    it("control: a 200 /setup/ with the CSP header still passes the CSP check, and without the header still fails it (#1513 R6)", async () => {
+      const withHeader = await checksCrafted(() => undefined);
+      expect(withHeader.find((check) => check.name === "the setup page has a strict Content-Security-Policy")?.ok).toBe(true);
+
+      const without = await checksCrafted((request) => (request.path === "/setup/" ? new Response("<h1>Connect your accounts</h1>", { status: 200 }) : undefined));
+      expect(without.find((check) => check.name === "the setup page has a strict Content-Security-Policy")?.ok).toBe(false);
+    });
+  });
+
   // A2: verify() end to end, the redirect really issued by a server and really offered to fetch. The stand-in Worker answers
   // everything else; a request the test names is sent to server A instead (same method, headers, body and fetch options as
   // verify() gave them), and A answers 307 with Location: <server B>/x. B sees every request that was followed.
