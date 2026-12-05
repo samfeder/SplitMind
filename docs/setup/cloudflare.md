@@ -75,8 +75,12 @@ The script prints each step:
    commit.
 9. **Health check.** `GET <origin>/health` must return `{"ok":true}`.
 10. **Verify.** If this run holds the admin token (it just generated it, or `SPLITMIND_ADMIN_TOKEN` is set), the
-    script runs the same checks as `npm run verify` below and fails if any does. Otherwise it tells you to run
-    `npm run verify` yourself.
+    script runs the same checks as `npm run verify` below and fails if any does. It does this only when the origin
+    is one of the targets wrangler reported for the deploy (the workers.dev URL). With a custom domain routed in the
+    dashboard, deploy skips verify and says so. If that origin is right, run `npm run verify` and confirm the
+    question it asks before sending the admin token to an origin that was not a target (`--trust-origin` skips the
+    question). If it is wrong, re-run `npm run deploy -- --origin <the right origin>`. With no admin token in hand,
+    deploy tells you to run `npm run verify` yourself.
 
 Then open the printed URL in a browser and sign in with the admin token.
 

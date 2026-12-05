@@ -84,9 +84,28 @@ if (args[0] === "whoami") {
 } else if (args[0] === "deploy") {
   const config = fs.readFileSync(path.join(process.cwd(), "wrangler.local.jsonc"), "utf8");
   state.deployedOrigins.push(JSON.parse(config.match(/"OOMOL_CONNECT_ORIGIN": ("[^"]*")/)[1]));
-  fs.mkdirSync(path.dirname(process.env.WRANGLER_OUTPUT_FILE_PATH), { recursive: true });
-  fs.writeFileSync(process.env.WRANGLER_OUTPUT_FILE_PATH, JSON.stringify({ type: "wrangler-session" }) + "\\n" +
-    JSON.stringify({ type: "deploy", targets: ["https://splitmind.fake-subdomain.workers.dev"], bundle_size: { raw_bytes: 2097152, gzip_bytes: 1048576 } }) + "\\n");
+  // FAKE_FAIL_DEPLOY=1 (#204): the upload fails (the run is interrupted) and no output file is written.
+  if (process.env.FAKE_FAIL_DEPLOY === "1") {
+    save();
+    console.error("fake wrangler: deploy failed");
+    process.exit(1);
+  }
+  // The "deploy" entry's targets (#204). Default: the workers.dev URL. FAKE_DEPLOY_TARGETS=<json array> sets them for every
+  // deploy of the run, or the JSON null leaves the "targets" key out; FAKE_DEPLOY_TARGETS_PER_DEPLOY=<json array of arrays>
+  // sets them per deploy (the nth deploy of the run uses entry n, the last entry repeating); FAKE_NO_DEPLOY_OUTPUT=1 writes
+  // no output file at all.
+  let targets = ["https://splitmind.fake-subdomain.workers.dev"];
+  if (process.env.FAKE_DEPLOY_TARGETS) targets = JSON.parse(process.env.FAKE_DEPLOY_TARGETS);
+  if (process.env.FAKE_DEPLOY_TARGETS_PER_DEPLOY) {
+    const perDeploy = JSON.parse(process.env.FAKE_DEPLOY_TARGETS_PER_DEPLOY);
+    targets = perDeploy[Math.min(state.deployedOrigins.length, perDeploy.length) - 1];
+  }
+  if (process.env.FAKE_NO_DEPLOY_OUTPUT !== "1") {
+    fs.mkdirSync(path.dirname(process.env.WRANGLER_OUTPUT_FILE_PATH), { recursive: true });
+    const entry = { type: "deploy", bundle_size: { raw_bytes: 2097152, gzip_bytes: 1048576 } };
+    if (targets !== null) entry.targets = targets;
+    fs.writeFileSync(process.env.WRANGLER_OUTPUT_FILE_PATH, JSON.stringify({ type: "wrangler-session" }) + "\\n" + JSON.stringify(entry) + "\\n");
+  }
 } else if (key === "secret list --config") {
   console.log(JSON.stringify(state.secrets.map((name) => ({ name, type: "secret_text" }))));
   // FAKE_BREAK_AFTER_SECRET_LIST=1 makes every later spawn of this stand-in fail with ENOENT (its interpreter is gone),
@@ -1818,7 +1837,7 @@ const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
 // Replaces fetch in the deploy process (NODE_OPTIONS=--import) with a stand-in Worker that answers /health and every
 // request scripts/verify-deployment.ts makes the way a correctly configured SplitMind Worker does, so the health check
 // and the verify step at the end of a deploy answer at once instead of hitting a made-up workers.dev host.
-// Env: FAKE_VERIFY_LOG=<file> appends one JSON line per request ({ method, path, auth }, auth being the sha256 of the
+// Env: FAKE_VERIFY_LOG=<file> appends one JSON line per request ({ method, host, path, auth }, auth being the sha256 of the
 // Authorization header or "" when there is none, so the log never holds a token); FAKE_VERIFY_FAIL=no-csp drops the
 // setup page's Content-Security-Policy, which fails exactly one verify check; FAKE_HEALTH_DOWN=1 answers /health 503;
 // FAKE_VERIFY_THROW=1 makes any request with an Authorization header throw, with that header in the message.
@@ -1835,7 +1854,7 @@ globalThis.fetch = async (input, init = {}) => {
   const body = init.body === undefined ? "" : String(init.body);
   if (process.env.FAKE_VERIFY_LOG) {
     const hashed = auth ? createHash("sha256").update(auth).digest("hex") : "";
-    appendFileSync(process.env.FAKE_VERIFY_LOG, JSON.stringify({ method, path: url.pathname, auth: hashed }) + "\\n");
+    appendFileSync(process.env.FAKE_VERIFY_LOG, JSON.stringify({ method, host: url.host, path: url.pathname, auth: hashed }) + "\\n");
   }
   // FAKE_VERIFY_THROW=1: a request that carries a credential fails the way fetch does, with the header in the message.
   if (process.env.FAKE_VERIFY_THROW === "1" && auth) throw new TypeError("fetch failed while sending " + auth);
@@ -3013,7 +3032,8 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
       it("an https origin still verifies (control)", () => {
         saveOrigin("https://splitmind.fake.example");
 
-        const result = run({ ...INTERACTIVE });
+        // The saved origin is among this deploy's targets (#204), or verify would be skipped.
+        const result = run({ ...INTERACTIVE, FAKE_DEPLOY_TARGETS: JSON.stringify(["https://splitmind.fake.example"]) });
 
         expect(result.status, result.stderr).toBe(0);
         expect(result.stdout).toContain("==> Verify");
@@ -3318,6 +3338,505 @@ describe("a wrangler that started but failed is not sent to bootstrap (#199)", {
       expect(result.stderr).toContain("run scripts/bootstrap.sh first");
       expect(result.stderr).not.toMatch(/was not set/);
       expect(readAccount().calls.filter((call) => call.startsWith("secret put"))).toEqual([]);
+    });
+  });
+});
+
+// #204: the end-of-run verify sends the admin token to state.origin once /health says ok. A mistyped --origin (or a
+// stale saved one) whose /health answers ok must not get it, so verify runs only when state.origin is one of the targets
+// the LAST `wrangler deploy` of this run reported. The stand-in Worker answers /health for any host, as such a host would.
+describe("deploy sends the admin token only to a target of this deploy (#204)", { timeout: 30_000 }, () => {
+  const WORKERS_DEV = "https://splitmind.fake-subdomain.workers.dev";
+  const TYPO = "https://typo.example";
+  const SAVED = "https://saved.example";
+  const NOT_AMONG = "is not among this deploy's targets";
+  const RUN_LINE = "==> Deployed. Run npm run verify to check it (it asks for the admin token).";
+  const hostOf = (origin: string) => new URL(origin).host;
+  const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+  const count = (text: string, needle: string) => text.split(needle).length - 1;
+
+  let stub: string;
+  let verifyLog: string;
+  beforeEach(() => {
+    stub = join(dir, "worker-stub.mjs");
+    verifyLog = join(dir, "verify-requests.ndjson");
+    writeFileSync(stub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}, ...args: string[]) {
+    return deployWith({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
+  }
+
+  function requests(): { method: string; host: string; path: string; auth: string }[] {
+    return existsSync(verifyLog)
+      ? readFileSync(verifyLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; host: string; path: string; auth: string })
+      : [];
+  }
+
+  function saveOrigin(origin: string): void {
+    writeFileSync(
+      join(checkout, "splitmind.local.json"),
+      JSON.stringify({
+        workerName: "splitmind",
+        d1: { name: "splitmind-db", id: "d1-id-0" },
+        kv: {
+          transit: { title: "splitmind-transit-files", id: "kv-id-0" },
+          oauth: { title: "splitmind-oauth", id: "kv-id-1" },
+        },
+        origin,
+      }),
+    );
+  }
+
+  const targets = (...list: string[]) => ({ FAKE_DEPLOY_TARGETS: JSON.stringify(list) });
+  const envToken = { SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey };
+
+  // Round 3 (R8): the line deploy prints when it skips verify because the origin is not one of the targets. It names the
+  // origin that was checked and does not suggest a workers.dev URL (a Worker configured for another origin fails the
+  // issuer check there).
+  const SKIP_PREFIX = "==> Deployed, but verify did not run.";
+  const SKIP_LINE = (origin: string) =>
+    `${SKIP_PREFIX} If ${origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
+
+  /** Verify was skipped: nothing carried the admin token to anyone, the health check still ran, and the run is a success. */
+  function expectSkipped(result: ReturnType<typeof run>, origin: string, targetText: string): void {
+    // No request to any host carried an Authorization header.
+    expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    expect(requests().filter((request) => request.path !== "/health")).toEqual([]);
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stderr).toContain(`deploy: not running verify: ${origin} ${NOT_AMONG} (${targetText})`);
+    expect(result.stdout).toContain(SKIP_LINE(origin));
+    expect(result.stdout).not.toContain("Run npm run verify to check it");
+    expect(result.stdout).not.toContain("To check it, run npm run verify");
+    expect(result.stdout).not.toContain("==> Verify");
+    expect(result.stdout).not.toContain("==> Deployed. Open");
+    expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
+    // The health check is unchanged: it still asked the origin.
+    expect(requests().some((request) => request.path === "/health" && request.host === hostOf(origin))).toBe(true);
+  }
+
+  describe("A1: the origin is not among the deploy's targets", () => {
+    it("a saved origin that is not a target, generated token: verify skipped, token never sent, printed once on stdout only", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE });
+
+      expectSkipped(result, TYPO, WORKERS_DEV);
+      const token = readAccount().secretValues[ADMIN]!.replace(/\n$/, "");
+      expect(count(result.stdout, token)).toBe(1);
+      expect(count(result.stderr, token)).toBe(0);
+    });
+
+    it("the same with the token from the environment: skipped, and the token is not printed anywhere", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...envToken });
+
+      expectSkipped(result, TYPO, WORKERS_DEV);
+      for (const output of [result.stdout, result.stderr]) {
+        expect(output).not.toContain(adminToken);
+        expect(output).not.toContain(encryptionKey);
+      }
+      expect(requests().some((request) => request.auth === sha(`Bearer ${adminToken}`))).toBe(false);
+    });
+
+    it("a mistyped --origin with nothing saved is skipped the same way", () => {
+      const result = run({ ...INTERACTIVE }, "--origin", TYPO);
+
+      expectSkipped(result, TYPO, WORKERS_DEV);
+    });
+
+    it("--origin overrides a saved origin: the flag's origin is the one checked against the targets", () => {
+      saveOrigin(WORKERS_DEV);
+
+      const result = run({ ...INTERACTIVE }, "--origin", TYPO);
+
+      expectSkipped(result, TYPO, WORKERS_DEV);
+    });
+
+    it("names every target, joined by a comma and a space, in the order wrangler reported them", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, "https://second.example", "https://first.example") });
+
+      expectSkipped(result, TYPO, `${WORKERS_DEV}, https://second.example, https://first.example`);
+    });
+
+    it("the match is exact: a longer host, another scheme or a subdomain of the saved origin is not a match", () => {
+      saveOrigin(SAVED);
+
+      const result = run({
+        ...INTERACTIVE,
+        ...targets("https://saved.example.evil.test", "http://saved.example", "https://sub.saved.example", "https://saved.example:8443"),
+      });
+
+      expectSkipped(
+        result,
+        SAVED,
+        "https://saved.example.evil.test, http://saved.example, https://sub.saved.example, https://saved.example:8443",
+      );
+    });
+
+    it("only one trailing slash is stripped from a target: https://saved.example// is not https://saved.example", () => {
+      saveOrigin(SAVED);
+
+      const result = run({ ...INTERACTIVE, ...targets(`${SAVED}//`) });
+
+      expectSkipped(result, SAVED, `${SAVED}//`);
+    });
+  });
+
+  describe("A2 (control): the origin is among the deploy's targets", () => {
+    it("a saved origin that the deploy reported: verify runs with the token, as before", () => {
+      saveOrigin(SAVED);
+
+      const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, SAVED) });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("==> Verify");
+      expect(result.stdout).toMatch(/^All \d+ checks passed\.$/m);
+      expect(result.stdout).toContain('PASS  GET /health returns {"ok":true}  (200)');
+      expect(result.stderr).not.toContain(NOT_AMONG);
+      expect(result.stdout).not.toContain(RUN_LINE);
+      const token = readAccount().secretValues[ADMIN]!.replace(/\n$/, "");
+      const created = requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      expect(created).toHaveLength(1);
+      expect(created[0]!.host).toBe(hostOf(SAVED));
+      expect(created[0]!.auth).toBe(sha(`Bearer ${token}`));
+    });
+
+    it("a target that carries one trailing slash still matches", () => {
+      saveOrigin(SAVED);
+
+      const result = run({ ...envToken, ...targets(`${SAVED}/`) });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("==> Verify");
+      expect(result.stderr).not.toContain(NOT_AMONG);
+      expect(requests().some((request) => request.auth === sha(`Bearer ${adminToken}`) && request.host === hostOf(SAVED))).toBe(true);
+    });
+
+    it("a --origin that the deploy reported verifies", () => {
+      const result = run({ ...envToken, ...targets(SAVED) }, "--origin", SAVED);
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("==> Verify");
+      expect(result.stderr).not.toContain(NOT_AMONG);
+    });
+  });
+
+  describe("A3: no usable record of this deploy's targets", () => {
+    it("no output file at all: skipped, with none reported", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, FAKE_NO_DEPLOY_OUTPUT: "1" });
+
+      expectSkipped(result, TYPO, "none reported");
+    });
+
+    it("an empty target list: skipped, with none reported", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, FAKE_DEPLOY_TARGETS: "[]" });
+
+      expectSkipped(result, TYPO, "none reported");
+    });
+
+    it("a deploy entry with no targets key: skipped, with none reported", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, FAKE_DEPLOY_TARGETS: "null" });
+
+      expectSkipped(result, TYPO, "none reported");
+    });
+
+    it("no output file with the token from the environment: skipped, token never printed", () => {
+      saveOrigin(SAVED);
+
+      const result = run({ ...envToken, FAKE_NO_DEPLOY_OUTPUT: "1" });
+
+      expectSkipped(result, SAVED, "none reported");
+      expect(result.stdout + result.stderr).not.toContain(adminToken);
+    });
+  });
+
+  describe("the last deploy of the run decides", () => {
+    it("no origin yet: the first deploy reports the workers.dev URL, the redeploy's targets are the ones that count", () => {
+      const elsewhere = "https://elsewhere.example";
+
+      const result = run({
+        ...INTERACTIVE,
+        FAKE_DEPLOY_TARGETS_PER_DEPLOY: JSON.stringify([[WORKERS_DEV], [elsewhere]]),
+      });
+
+      expect(readAccount().deployedOrigins).toEqual(["", WORKERS_DEV]);
+      expectSkipped(result, WORKERS_DEV, elsewhere);
+    });
+
+    it("no origin yet and the redeploy reports it too: verify runs (control)", () => {
+      const result = run({
+        ...INTERACTIVE,
+        FAKE_DEPLOY_TARGETS_PER_DEPLOY: JSON.stringify([[WORKERS_DEV], ["https://custom.example", WORKERS_DEV]]),
+      });
+
+      expect(readAccount().deployedOrigins).toEqual(["", WORKERS_DEV]);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("==> Verify");
+      expect(result.stderr).not.toContain(NOT_AMONG);
+    });
+
+    it("no origin yet and the redeploy reports no targets: skipped, with none reported", () => {
+      // The first deploy must report the URL (that is how the origin is learned), so only the second one is empty.
+      const result = run({
+        ...INTERACTIVE,
+        FAKE_DEPLOY_TARGETS_PER_DEPLOY: JSON.stringify([[WORKERS_DEV], []]),
+      });
+
+      expectSkipped(result, WORKERS_DEV, "none reported");
+    });
+  });
+
+  describe("ordering with the other guards", () => {
+    it("the https message wins when the origin is both non-https and not a target", () => {
+      saveOrigin("http://typo.example");
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toContain("deploy: not running verify against a non-https origin");
+      expect(result.stderr).not.toContain(NOT_AMONG);
+      expect(result.stdout).toContain(RUN_LINE);
+      expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    it("a failing health check still stops the run first (exit 1, the health message), before any skip message", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, FAKE_HEALTH_DOWN: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('deploy: /health did not return {"ok":true}');
+      expect(result.stderr).not.toContain(NOT_AMONG);
+      expect(result.stdout).not.toContain(RUN_LINE);
+      expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    it("with no admin token to verify with, a non-target origin changes nothing: the usual run-verify line, exit 0, nothing sent", () => {
+      saveOrigin(TYPO);
+      setAccount({
+        ...readAccount(),
+        secrets: [ADMIN, KEY],
+        secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey },
+      });
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(RUN_LINE);
+      expect(result.stdout).not.toContain("==> Verify");
+      expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+  });
+
+  describe("round 2/3: what the skip tells the person to run (R1, R8)", () => {
+    it("a target that is a prefix of the origin is not a match: https://saved.example does not cover https://saved.example.evil", () => {
+      saveOrigin("https://saved.example.evil");
+
+      const result = run({ ...INTERACTIVE, ...targets(SAVED) });
+
+      expectSkipped(result, "https://saved.example.evil", SAVED);
+    });
+
+    it("R8: the line names the origin that was checked and never suggests a workers.dev URL, even when the deploy reported one", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, ...targets("https://custom.example", WORKERS_DEV) });
+
+      expectSkipped(result, TYPO, `https://custom.example, ${WORKERS_DEV}`);
+      expect(result.stdout).not.toMatch(/npm run verify -- --origin/);
+      expect(result.stdout).not.toContain(`--origin ${WORKERS_DEV}`);
+      expect(result.stdout.split("\n").filter((line) => line.startsWith(SKIP_PREFIX))).toEqual([SKIP_LINE(TYPO)]);
+    });
+
+    it("the other skips keep their existing line: non-https, and no admin token in hand", () => {
+      saveOrigin("http://typo.example");
+      const https = run({ ...INTERACTIVE });
+      expect(https.stdout).toContain(RUN_LINE);
+      expect(https.stdout).not.toContain(SKIP_PREFIX);
+
+      saveOrigin(TYPO);
+      setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
+      const noToken = run({ ...INTERACTIVE });
+      expect(noToken.stdout).toContain(RUN_LINE);
+      expect(noToken.stdout).not.toContain(SKIP_PREFIX);
+    });
+  });
+
+  describe("round 2: deploy records the last deploy's targets for npm run verify (R1)", () => {
+    const savedState = () => JSON.parse(readFileSync(join(checkout, "splitmind.local.json"), "utf8")) as Record<string, unknown>;
+
+    it("a first run writes lastTargets: the workers.dev URL the deploy reported, next to the origin it learned", () => {
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV]);
+      expect(savedState().origin).toBe(WORKERS_DEV);
+    });
+
+    it("after the redeploy it holds the LAST deploy's targets, not the first's", () => {
+      const result = run({
+        ...INTERACTIVE,
+        FAKE_DEPLOY_TARGETS_PER_DEPLOY: JSON.stringify([[WORKERS_DEV], [WORKERS_DEV, "https://custom.example"]]),
+      });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV, "https://custom.example"]);
+    });
+
+    it("targets are kept as wrangler reported them, in order, even when verify is skipped", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, ...targets("https://b.example", WORKERS_DEV, `${SAVED}/`) });
+
+      expectSkipped(result, TYPO, `https://b.example, ${WORKERS_DEV}, ${SAVED}/`);
+      expect(savedState().lastTargets).toEqual(["https://b.example", WORKERS_DEV, `${SAVED}/`]);
+      expect(savedState().origin).toBe(TYPO);
+    });
+
+    it("a later run replaces them", () => {
+      saveOrigin(SAVED);
+      run({ ...INTERACTIVE, ...targets(WORKERS_DEV, SAVED) });
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV, SAVED]);
+
+      const second = run({ ...envToken, ...targets(WORKERS_DEV) });
+
+      expect(second.status, second.stderr).toBe(0);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV]);
+      expect(savedState().origin).toBe(SAVED);
+    });
+
+    it("the rest of the state file is untouched and holds no secret", () => {
+      const result = run({ ...envToken });
+
+      expect(result.status, result.stderr).toBe(0);
+      const state = savedState();
+      expect(Object.keys(state).sort()).toEqual(["d1", "kv", "lastTargets", "origin", "workerName"]);
+      expect(JSON.stringify(state)).not.toContain(adminToken);
+      expect(JSON.stringify(state)).not.toContain(encryptionKey);
+    });
+  });
+
+  describe("round 3: an interrupted deploy leaves lastTargets that verify can trust (R5)", () => {
+    const savedState = () => JSON.parse(readFileSync(join(checkout, "splitmind.local.json"), "utf8")) as Record<string, unknown>;
+    const writeSaved = (origin: string, lastTargets: unknown) =>
+      writeFileSync(
+        join(checkout, "splitmind.local.json"),
+        JSON.stringify({
+          workerName: "splitmind",
+          d1: { name: "splitmind-db", id: "d1-id-0" },
+          kv: {
+            transit: { title: "splitmind-transit-files", id: "kv-id-0" },
+            oauth: { title: "splitmind-oauth", id: "kv-id-1" },
+          },
+          origin,
+          lastTargets,
+        }),
+      );
+
+    it("E3: a changed origin whose wrangler deploy fails leaves lastTargets [], so the next verify asks (and refuses non-interactively)", () => {
+      writeSaved(WORKERS_DEV, [WORKERS_DEV]);
+
+      const result = run({ ...envToken, FAKE_FAIL_DEPLOY: "1" }, "--origin", TYPO);
+
+      expect(result.status).toBe(1);
+      expect(readAccount().calls.some((call) => call.startsWith("deploy"))).toBe(true);
+      expect(savedState().origin).toBe(TYPO);
+      expect(savedState().lastTargets).toEqual([]);
+      // The same checkout, the same script, a bare verify with the token in the environment.
+      const verifyLogFile = join(dir, "verify-after.ndjson");
+      const recorder = join(dir, "recorder.mjs");
+      writeFileSync(
+        recorder,
+        [
+          'import { appendFileSync } from "node:fs";',
+          "globalThis.fetch = async (input, init = {}) => {",
+          "  const url = new URL(String(input));",
+          '  appendFileSync(process.env.REQUEST_LOG, JSON.stringify({ host: url.host, path: url.pathname }) + String.fromCharCode(10));',
+          '  return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });',
+          "};",
+          "",
+        ].join("\n"),
+      );
+      const { SPLITMIND_TEST_INTERACTIVE: _i, NODE_OPTIONS: _o, ...outer } = process.env;
+      const verifyRun = spawnSync(process.execPath, [join(checkout, "scripts/verify-deployment.ts")], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: { ...outer, SPLITMIND_ADMIN_TOKEN: adminToken, NODE_OPTIONS: `--import=${recorder}`, REQUEST_LOG: verifyLogFile },
+      });
+      expect(existsSync(verifyLogFile) ? readFileSync(verifyLogFile, "utf8") : "").toBe("");
+      expect(verifyRun.status, verifyRun.stdout + verifyRun.stderr).toBe(2);
+      expect(verifyRun.stderr).toContain(
+        `verify: ${TYPO} was not among the last deploy's targets (none); pass --origin <host> or --trust-origin`,
+      );
+    });
+
+    it("an unchanged origin whose deploy fails keeps the saved list", () => {
+      writeSaved(WORKERS_DEV, [WORKERS_DEV, "https://custom.example"]);
+
+      const result = run({ ...envToken, FAKE_FAIL_DEPLOY: "1" });
+
+      expect(result.status).toBe(1);
+      expect(savedState().origin).toBe(WORKERS_DEV);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV, "https://custom.example"]);
+    });
+
+    it("an explicit --origin equal to the saved one counts as unchanged: the saved list is kept", () => {
+      writeSaved(WORKERS_DEV, [WORKERS_DEV]);
+
+      const result = run({ ...envToken, FAKE_FAIL_DEPLOY: "1" }, "--origin", WORKERS_DEV);
+
+      expect(result.status).toBe(1);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV]);
+    });
+
+    it("a changed origin starts from [] even when the old list held the new origin, and a deploy that succeeds then records the new targets", () => {
+      writeSaved(WORKERS_DEV, [WORKERS_DEV, SAVED]);
+
+      const failed = run({ ...envToken, FAKE_FAIL_DEPLOY: "1" }, "--origin", SAVED);
+      expect(failed.status).toBe(1);
+      expect(savedState().lastTargets).toEqual([]);
+
+      const ok = run({ ...envToken, ...targets(SAVED) }, "--origin", SAVED);
+      expect(ok.status, ok.stderr).toBe(0);
+      expect(savedState().lastTargets).toEqual([SAVED]);
+    });
+  });
+
+  describe("round 2: docs (R3)", () => {
+    it("the Verify step in docs/setup/cloudflare.md says it runs only for a target wrangler reported, and what to do with a custom domain", () => {
+      const text = readFileSync(join(repo, "docs/setup/cloudflare.md"), "utf8");
+      const start = text.indexOf("**Verify.**");
+      expect(start, "the Verify step").toBeGreaterThan(-1);
+      const step = text.slice(start, text.indexOf("\n\n", start)).replace(/\s+/g, " ");
+
+      expect(step).toMatch(/target/i);
+      expect(step).toContain("workers.dev");
+      expect(step).toMatch(/custom domain/i);
+      expect(step).toContain("npm run verify");
+      expect(step).toContain("--trust-origin");
+    });
+
+    it("round 3 (R8): the step agrees with the skip line: confirm the origin, or re-run deploy with the right --origin; no workers.dev suggestion for verify", () => {
+      const text = readFileSync(join(repo, "docs/setup/cloudflare.md"), "utf8");
+      const start = text.indexOf("**Verify.**");
+      const step = text.slice(start, text.indexOf("\n\n", start)).replace(/\s+/g, " ");
+
+      expect(step).toContain("npm run deploy -- --origin");
+      expect(step).toMatch(/confirm/i);
+      expect(step).not.toMatch(/npm run verify -- --origin/);
     });
   });
 });

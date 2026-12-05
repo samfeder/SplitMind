@@ -10,7 +10,11 @@ you meant, and how to check them. `npm run verify` (below) tests the ones that c
 ```bash
 npm run verify                          # uses the origin saved by npm run deploy
 npm run verify -- --origin https://<your-worker>.workers.dev
+npm run verify -- --origin https://<other-origin> --trust-origin   # an origin deploy did not save
 ```
+
+An `--origin` that differs from the one deploy saved is asked about first (`[y/N]`), because the admin token goes
+there. Without a terminal it is refused; pass `--trust-origin` to send the token there anyway.
 
 It asks for the admin token with hidden input (or reads `SPLITMIND_ADMIN_TOKEN`). It never prints it. It creates
 one temporary runtime token, which is allowed every proxy and every action, so any refusal it sees comes from the

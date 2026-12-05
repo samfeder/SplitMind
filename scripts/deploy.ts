@@ -66,6 +66,8 @@ export interface DeployState {
   d1: { name: string; id: string };
   kv: { transit: { title: string; id: string }; oauth: { title: string; id: string } };
   origin?: string;
+  /** The targets wrangler reported for the last deploy, in its order. `npm run verify` checks the origin against them. */
+  lastTargets?: string[];
 }
 
 export interface RenderValues {
@@ -305,6 +307,11 @@ function findOrCreateKv(title: string): string {
 }
 
 // --- steps ----------------------------------------------------------------------------------------------------------
+
+/** A saved list of strings; anything else (missing, null, a string, a list with a non-string) is the empty list. */
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string") ? (value as string[]) : [];
+}
 
 function readState(): DeployState | undefined {
   return existsSync(statePath) ? (JSON.parse(readFileSync(statePath, "utf8")) as DeployState) : undefined;
@@ -802,6 +809,9 @@ async function main(): Promise<number> {
     },
     ...(values.origin ? { origin: values.origin } : saved?.origin ? { origin: saved.origin } : {}),
   };
+  // The saved targets describe the saved origin only. A new origin starts with none, so a run that fails before a
+  // deploy finishes leaves a state `npm run verify` will ask about.
+  state.lastTargets = state.origin && state.origin === saved?.origin ? stringList(saved.lastTargets) : [];
   writeState(state);
   render(state);
 
@@ -813,6 +823,9 @@ async function main(): Promise<number> {
 
   build(template, version);
   const record = deploy();
+  let lastRecord = record;
+  state.lastTargets = record?.targets ?? [];
+  writeState(state);
 
   if (!state.origin) {
     const url = record && workersDevOrigin(record);
@@ -821,7 +834,9 @@ async function main(): Promise<number> {
     writeState(state);
     console.log(`==> Origin is ${url}; redeploying with it`);
     render(state);
-    deploy();
+    lastRecord = deploy();
+    state.lastTargets = lastRecord?.targets ?? [];
+    writeState(state);
   }
 
   console.log("==> Secrets");
@@ -841,6 +856,18 @@ async function main(): Promise<number> {
   if (!/^https:\/\/[^/\s]+$/.test(state.origin)) {
     console.error("deploy: not running verify against a non-https origin");
     console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+    return 0;
+  }
+  // Only a Worker this deploy reported (the last `wrangler deploy` of this run) gets the admin token.
+  const targets = lastRecord?.targets ?? [];
+  const origin = state.origin.replace(/\/$/, "");
+  if (!targets.some((target) => target.replace(/\/$/, "") === origin)) {
+    console.error(
+      `deploy: not running verify: ${state.origin} is not among this deploy's targets (${targets.join(", ") || "none reported"})`,
+    );
+    console.log(
+      `==> Deployed, but verify did not run. If ${state.origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`,
+    );
     return 0;
   }
   const tokenProblem = tokenCharsProblem(adminToken);
