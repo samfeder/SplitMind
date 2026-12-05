@@ -100,6 +100,8 @@ export async function request(
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    // A token-bearing request never follows a redirect (#1513): a 3xx is returned as-is and its Location is not requested.
+    redirect: "manual",
   });
   const text = await response.text();
   let json: Envelope | undefined;
@@ -112,7 +114,7 @@ export async function request(
 }
 
 /** Calls an MCP tool with a runtime token and returns its structured result (the endpoint answers in SSE framing). */
-async function callTool(origin: string, token: string, name: string, args: unknown): Promise<{ status: number; result: Record<string, unknown> | undefined }> {
+export async function callTool(origin: string, token: string, name: string, args: unknown): Promise<{ status: number; result: Record<string, unknown> | undefined }> {
   const response = await fetch(sameOriginUrl("/mcp", origin), {
     method: "POST",
     headers: {
@@ -121,6 +123,7 @@ async function callTool(origin: string, token: string, name: string, args: unkno
       accept: "application/json, text/event-stream",
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    redirect: "manual",
   });
   const text = await response.text();
   const payload = text.trimStart().startsWith("{")
@@ -143,7 +146,12 @@ function toolError(result: Record<string, unknown> | undefined): string {
   return result ? `ok=${String(result.ok)}${error?.code ? ` ${error.code}` : ""}` : "no result";
 }
 
+function isRedirect(status: number): boolean {
+  return status >= 300 && status < 400;
+}
+
 function describe(result: { status: number; json: Envelope | undefined; text: string }): string {
+  if (isRedirect(result.status)) return `${result.status} redirect, not followed`;
   return `${result.status}${result.json?.errorCode ? ` ${result.json.errorCode}` : ""}`;
 }
 
@@ -318,7 +326,7 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     const inside = await request(origin, "POST", "/v1/actions/notion.search", token, {});
     check(
       "an allowlisted action is not refused by policy",
-      !["unknown_action", "action_not_allowed", "action_blocked"].includes(inside.json?.errorCode ?? "") && inside.status !== 401,
+      !["unknown_action", "action_not_allowed", "action_blocked"].includes(inside.json?.errorCode ?? "") && inside.status !== 401 && !isRedirect(inside.status),
       describe(inside),
       { status: inside.status, carried: "runtime" },
     );
