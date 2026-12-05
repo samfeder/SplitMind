@@ -289,10 +289,13 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     const services = Array.isArray(providers.json?.data)
       ? (providers.json.data as { service: string }[]).map((provider) => provider.service).sort()
       : [];
-    check(`only ${listOf(expected)} are offered`, providers.status === 200 && services.join(",") === expected.join(","), providers.status === 200 ? `200 [${services.join(", ")}]` : describe(providers), {
-      status: providers.status,
-      carried: "runtime",
-    });
+    const providersDetail = providers.status === 200 ? `200 [${services.join(", ")}]` : describe(providers);
+    check(
+      `only ${listOf(expected)} are offered`,
+      providers.status === 200 && services.join(",") === expected.join(","),
+      providersDetail,
+      { status: providers.status, carried: "runtime" },
+    );
 
     const outside = await request(origin, "POST", "/v1/actions/github.get_current_user", token, {});
     check(
@@ -314,17 +317,18 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     // Blocked ids sit inside an allowed provider (e.g. gmail.* minus mailbox settings), so the block must win.
     if (blocked.length > 0) {
       const codes: string[] = [];
-      const statuses: number[] = [];
+      const notBlocked: number[] = [];
       for (const actionId of blocked) {
         const refused = await request(origin, "POST", `/v1/actions/${encodeURIComponent(actionId)}`, token, {});
         codes.push(`${actionId}=${describe(refused)}`);
-        statuses.push(refused.status);
+        if (refused.json?.errorCode !== "action_blocked") notBlocked.push(refused.status);
       }
       check(
         `the ${blocked.length} blocked action(s) are refused by policy`,
         codes.every((code) => code.endsWith(" action_blocked")),
         codes.join(", "),
-        { status: statuses.find((status) => status === 401) ?? 0, carried: "runtime" },
+        // An auth failure only when every answer that was not action_blocked was a 401; a mixed run is a plain failure.
+        notBlocked.length > 0 && notBlocked.every((status) => status === 401) ? { status: 401, carried: "runtime" } : undefined,
       );
     }
 
@@ -446,9 +450,16 @@ type SavedState = { origin?: string; lastTargets?: unknown };
 
 /** Reads deploy's state file. A file that cannot be trusted comes back as a short reason, never its contents. */
 function readState(path: string): SavedState | { unreadable: string } {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { unreadable: code ? `cannot be read (${code})` : "cannot be read" };
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    parsed = JSON.parse(text);
   } catch {
     return { unreadable: "not valid JSON" };
   }
@@ -496,7 +507,7 @@ async function main(): Promise<number> {
     } else if (unreadable) {
       refusal = `verify: splitmind.local.json is unreadable (${unreadable}), so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
       question = `Send the admin token to ${origin}? splitmind.local.json is unreadable, so it cannot be checked against deploy's origin. [y/N] `;
-    } else if (savedState && !("origin" in savedState) && !("lastTargets" in savedState)) {
+    } else if (savedState && savedState.origin === undefined && savedState.lastTargets === undefined) {
       refusal = `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
       question = `Send the admin token to ${origin}? splitmind.local.json has no saved origin or targets, so it cannot be checked against deploy's origin. [y/N] `;
     } else if (originMismatch(values.origin, saved)) {

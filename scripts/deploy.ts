@@ -1003,6 +1003,10 @@ async function main(): Promise<number> {
   const isTarget = targets.includes(state.origin);
   const skippedLine = `==> Deployed, but verify did not run. If ${state.origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
   if (!adminToken) {
+    if (originProblem(state.origin, { loopbackHttp: false })) {
+      console.log(`==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`);
+      return 0;
+    }
     console.log(isTarget ? "==> Deployed. Run npm run verify to check it (it asks for the admin token)." : skippedLine);
     return 0;
   }
