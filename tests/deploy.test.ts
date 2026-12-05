@@ -3388,14 +3388,22 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
   const targets = (...list: string[]) => ({ FAKE_DEPLOY_TARGETS: JSON.stringify(list) });
   const envToken = { SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey };
 
-  /** Verify was skipped: nothing carried the admin token to anyone, the health check still ran, and the run is a success. */
-  function expectSkipped(result: ReturnType<typeof run>, origin: string, targetText: string): void {
+  const HOST_HINT = "https://<the host your Worker answers on>";
+  const CHECK_HINT = (origin: string) => `==> Deployed. To check it, run npm run verify -- --origin ${origin}`;
+
+  /**
+   * Verify was skipped: nothing carried the admin token to anyone, the health check still ran, and the run is a success.
+   * hintOrigin is the workers.dev target of the last deploy that stdout points the next verify at (none: the placeholder).
+   */
+  function expectSkipped(result: ReturnType<typeof run>, origin: string, targetText: string, hintOrigin?: string): void {
     // No request to any host carried an Authorization header.
     expect(requests().filter((request) => request.auth !== "")).toEqual([]);
     expect(requests().filter((request) => request.path !== "/health")).toEqual([]);
     expect(result.status, result.stderr).toBe(0);
     expect(result.stderr).toContain(`deploy: not running verify: ${origin} ${NOT_AMONG} (${targetText})`);
-    expect(result.stdout).toContain(RUN_LINE);
+    // Round 2 (R1): a bare `npm run verify` would be told to send the token to the refused origin, so the hint names one.
+    expect(result.stdout).toContain(CHECK_HINT(hintOrigin ?? HOST_HINT));
+    expect(result.stdout).not.toContain("Run npm run verify to check it");
     expect(result.stdout).not.toContain("==> Verify");
     expect(result.stdout).not.toContain("==> Deployed. Open");
     expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
@@ -3409,7 +3417,7 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
 
       const result = run({ ...INTERACTIVE });
 
-      expectSkipped(result, TYPO, WORKERS_DEV);
+      expectSkipped(result, TYPO, WORKERS_DEV, WORKERS_DEV);
       const token = readAccount().secretValues[ADMIN]!.replace(/\n$/, "");
       expect(count(result.stdout, token)).toBe(1);
       expect(count(result.stderr, token)).toBe(0);
@@ -3420,7 +3428,7 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
 
       const result = run({ ...envToken });
 
-      expectSkipped(result, TYPO, WORKERS_DEV);
+      expectSkipped(result, TYPO, WORKERS_DEV, WORKERS_DEV);
       for (const output of [result.stdout, result.stderr]) {
         expect(output).not.toContain(adminToken);
         expect(output).not.toContain(encryptionKey);
@@ -3431,7 +3439,7 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
     it("a mistyped --origin with nothing saved is skipped the same way", () => {
       const result = run({ ...INTERACTIVE }, "--origin", TYPO);
 
-      expectSkipped(result, TYPO, WORKERS_DEV);
+      expectSkipped(result, TYPO, WORKERS_DEV, WORKERS_DEV);
     });
 
     it("--origin overrides a saved origin: the flag's origin is the one checked against the targets", () => {
@@ -3439,7 +3447,7 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
 
       const result = run({ ...INTERACTIVE }, "--origin", TYPO);
 
-      expectSkipped(result, TYPO, WORKERS_DEV);
+      expectSkipped(result, TYPO, WORKERS_DEV, WORKERS_DEV);
     });
 
     it("names every target, joined by a comma and a space, in the order wrangler reported them", () => {
@@ -3447,7 +3455,7 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
 
       const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, "https://second.example", "https://first.example") });
 
-      expectSkipped(result, TYPO, `${WORKERS_DEV}, https://second.example, https://first.example`);
+      expectSkipped(result, TYPO, `${WORKERS_DEV}, https://second.example, https://first.example`, WORKERS_DEV);
     });
 
     it("the match is exact: a longer host, another scheme or a subdomain of the saved origin is not a match", () => {
@@ -3623,6 +3631,118 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(result.stdout).toContain(RUN_LINE);
       expect(result.stdout).not.toContain("==> Verify");
       expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+  });
+
+  describe("round 2: what the skip tells the person to run (R1)", () => {
+    it("a target that is a prefix of the origin is not a match: https://saved.example does not cover https://saved.example.evil", () => {
+      saveOrigin("https://saved.example.evil");
+
+      const result = run({ ...INTERACTIVE, ...targets(SAVED) });
+
+      expectSkipped(result, "https://saved.example.evil", SAVED);
+    });
+
+    it("with several workers.dev targets the first one is named", () => {
+      saveOrigin(TYPO);
+      const second = "https://other-name.other-sub.workers.dev";
+
+      const result = run({ ...INTERACTIVE, ...targets("https://custom.example", second, WORKERS_DEV) });
+
+      expectSkipped(result, TYPO, `https://custom.example, ${second}, ${WORKERS_DEV}`, second);
+    });
+
+    it("the hint comes from the LAST deploy's targets", () => {
+      const renamed = "https://renamed.new-sub.workers.dev";
+
+      const result = run({
+        ...INTERACTIVE,
+        FAKE_DEPLOY_TARGETS_PER_DEPLOY: JSON.stringify([[WORKERS_DEV], [renamed]]),
+      });
+
+      expectSkipped(result, WORKERS_DEV, renamed, renamed);
+    });
+
+    it("the other skips keep their existing line: non-https, and no admin token in hand", () => {
+      saveOrigin("http://typo.example");
+      const https = run({ ...INTERACTIVE });
+      expect(https.stdout).toContain(RUN_LINE);
+      expect(https.stdout).not.toContain("To check it, run npm run verify -- --origin");
+
+      saveOrigin(TYPO);
+      setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
+      const noToken = run({ ...INTERACTIVE });
+      expect(noToken.stdout).toContain(RUN_LINE);
+      expect(noToken.stdout).not.toContain("To check it, run npm run verify -- --origin");
+    });
+  });
+
+  describe("round 2: deploy records the last deploy's targets for npm run verify (R1)", () => {
+    const savedState = () => JSON.parse(readFileSync(join(checkout, "splitmind.local.json"), "utf8")) as Record<string, unknown>;
+
+    it("a first run writes lastTargets: the workers.dev URL the deploy reported, next to the origin it learned", () => {
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV]);
+      expect(savedState().origin).toBe(WORKERS_DEV);
+    });
+
+    it("after the redeploy it holds the LAST deploy's targets, not the first's", () => {
+      const result = run({
+        ...INTERACTIVE,
+        FAKE_DEPLOY_TARGETS_PER_DEPLOY: JSON.stringify([[WORKERS_DEV], [WORKERS_DEV, "https://custom.example"]]),
+      });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV, "https://custom.example"]);
+    });
+
+    it("targets are kept as wrangler reported them, in order, even when verify is skipped", () => {
+      saveOrigin(TYPO);
+
+      const result = run({ ...INTERACTIVE, ...targets("https://b.example", WORKERS_DEV, `${SAVED}/`) });
+
+      expectSkipped(result, TYPO, `https://b.example, ${WORKERS_DEV}, ${SAVED}/`, WORKERS_DEV);
+      expect(savedState().lastTargets).toEqual(["https://b.example", WORKERS_DEV, `${SAVED}/`]);
+      expect(savedState().origin).toBe(TYPO);
+    });
+
+    it("a later run replaces them", () => {
+      saveOrigin(SAVED);
+      run({ ...INTERACTIVE, ...targets(WORKERS_DEV, SAVED) });
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV, SAVED]);
+
+      const second = run({ ...envToken, ...targets(WORKERS_DEV) });
+
+      expect(second.status, second.stderr).toBe(0);
+      expect(savedState().lastTargets).toEqual([WORKERS_DEV]);
+      expect(savedState().origin).toBe(SAVED);
+    });
+
+    it("the rest of the state file is untouched and holds no secret", () => {
+      const result = run({ ...envToken });
+
+      expect(result.status, result.stderr).toBe(0);
+      const state = savedState();
+      expect(Object.keys(state).sort()).toEqual(["d1", "kv", "lastTargets", "origin", "workerName"]);
+      expect(JSON.stringify(state)).not.toContain(adminToken);
+      expect(JSON.stringify(state)).not.toContain(encryptionKey);
+    });
+  });
+
+  describe("round 2: docs (R3)", () => {
+    it("the Verify step in docs/setup/cloudflare.md says it runs only for a target wrangler reported, and what to do with a custom domain", () => {
+      const text = readFileSync(join(repo, "docs/setup/cloudflare.md"), "utf8");
+      const start = text.indexOf("**Verify.**");
+      expect(start, "the Verify step").toBeGreaterThan(-1);
+      const step = text.slice(start, text.indexOf("\n\n", start)).replace(/\s+/g, " ");
+
+      expect(step).toMatch(/target/i);
+      expect(step).toContain("workers.dev");
+      expect(step).toMatch(/custom domain/i);
+      expect(step).toContain("npm run verify");
+      expect(step).toContain("--trust-origin");
     });
   });
 });

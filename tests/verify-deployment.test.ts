@@ -751,6 +751,12 @@ describe("npm run verify asks before sending the admin token to an origin deploy
   const OTHER = "https://other.example";
   const REFUSAL = (given: string, saved: string) =>
     `verify: --origin ${given} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
+  const DECLINED = "verify: not sending the admin token; nothing was checked";
+  const WORKERS_DEV = "https://splitmind.fake-subdomain.workers.dev";
+  const NOT_TARGET = (origin: string, targets: string) =>
+    `verify: ${origin} was not among the last deploy's targets (${targets}); pass --origin <host> or --trust-origin`;
+  const TARGET_QUESTION = (origin: string, targets: string) =>
+    `Send the admin token to ${origin}? The last deploy did not report it as one of its targets (${targets}). [y/N] `;
   const QUESTION = (given: string, saved: string) =>
     `Send the admin token to ${given}? It is not the origin saved by deploy (${saved}). [y/N] `;
 
@@ -791,8 +797,11 @@ describe("npm run verify asks before sending the admin token to an origin deploy
     rmSync(dir, { recursive: true, force: true });
   });
 
-  function save(origin: string | undefined): void {
-    writeFileSync(join(dir, "splitmind.local.json"), JSON.stringify(origin === undefined ? { workerName: "splitmind" } : { workerName: "splitmind", origin }));
+  function save(origin: string | undefined, lastTargets?: string[]): void {
+    writeFileSync(
+      join(dir, "splitmind.local.json"),
+      JSON.stringify({ workerName: "splitmind", ...(origin === undefined ? {} : { origin }), ...(lastTargets === undefined ? {} : { lastTargets }) }),
+    );
   }
 
   function recorded(): { host: string; path: string; authorization: string }[] {
@@ -814,13 +823,13 @@ describe("npm run verify asks before sending the admin token to an origin deploy
     return `http://127.0.0.1:${(counting.address() as AddressInfo).port}`;
   }
 
-  function childEnv(token: string | undefined, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  function childEnv(token: string | null, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     const { SPLITMIND_ADMIN_TOKEN: _outer, SPLITMIND_TEST_INTERACTIVE: _interactive, NODE_OPTIONS: _options, ...rest } = process.env;
-    return { ...rest, ...(token === undefined ? {} : { SPLITMIND_ADMIN_TOKEN: token }), REQUEST_LOG: requestLog, ...extra };
+    return { ...rest, ...(token === null ? {} : { SPLITMIND_ADMIN_TOKEN: token }), REQUEST_LOG: requestLog, ...extra };
   }
 
   /** Not interactive: stdin and stdout are pipes. */
-  async function run(args: string[], token: string | undefined = ADMIN, extra: NodeJS.ProcessEnv = {}) {
+  async function run(args: string[], token: string | null = ADMIN, extra: NodeJS.ProcessEnv = {}) {
     const child = spawn(process.execPath, [checkoutScript, ...args], { env: childEnv(token, extra), cwd: dir });
     let stdout = "";
     let stderr = "";
@@ -849,7 +858,7 @@ describe("npm run verify asks before sending the admin token to an origin deploy
     it("refuses before asking for a token: with no token set, the message is the origin one, not the token one", async () => {
       save(SAVED);
 
-      const result = await run(["--origin", OTHER], undefined, withRecorder());
+      const result = await run(["--origin", OTHER], null, withRecorder());
 
       expect(result.status).toBe(2);
       expect(result.stderr).toContain(REFUSAL(OTHER, SAVED));
@@ -1032,6 +1041,9 @@ describe("npm run verify asks before sending the admin token to an origin deploy
           "    if not sent and b'[y/N]' in buf:",
           "        sent = True",
           "        os.write(fd, answer)",
+          "    if b'Admin token (input hidden)' in buf:",
+          "        os.kill(pid, signal.SIGKILL)",
+          "        break",
           "else:",
           "    os.kill(pid, signal.SIGKILL)",
           "_, status = os.waitpid(pid, 0)",
@@ -1043,7 +1055,7 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       return file;
     };
 
-    async function runTty(answer: string, args: string[], token: string | undefined = ADMIN) {
+    async function runTty(answer: string, args: string[], token: string | null = ADMIN) {
       const child = spawn("python3", ["-I", driver(), answer, process.execPath, checkoutScript, ...args], { env: childEnv(token), cwd: dir });
       let transcript = "";
       let stderr = "";
@@ -1090,6 +1102,9 @@ describe("npm run verify asks before sending the admin token to an origin deploy
         expect(result.transcript).not.toContain("Verifying");
         expect(result.transcript).not.toMatch(/^(PASS|FAIL) {2}/m);
         expect(result.transcript).not.toContain(ADMIN);
+        // Round 2 (R2): declining is exit 2 with a message that says nothing was checked.
+        expect(result.status).toBe(2);
+        expect(result.transcript).toContain(DECLINED);
       });
     }
 
@@ -1097,11 +1112,148 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       save(SAVED);
       const origin = await startCounting();
 
-      const result = await runTty("n\r", ["--origin", origin], undefined);
+      const result = await runTty("n\r", ["--origin", origin], null);
 
       expect(result.transcript).toContain(QUESTION(origin, SAVED));
       expect(result.transcript).not.toContain("Admin token (input hidden)");
       expect(countedRequests).toEqual([]);
+    });
+
+    for (const [name, keys] of [
+      ["Ctrl-D (end of input)", "\u0004"],
+      ["Ctrl-C", "\u0003"],
+    ] as const) {
+      it(`${name} at the question counts as no: exit 2 with the decline message, nothing sent, no unsettled top-level await`, async () => {
+        save(SAVED);
+        const origin = await startCounting();
+
+        const result = await runTty(keys, ["--origin", origin]);
+
+        expect(result.transcript).toContain(QUESTION(origin, SAVED));
+        expect(result.transcript).toContain(DECLINED);
+        expect(result.transcript).not.toMatch(/unsettled|Warning: Detected unsettled/i);
+        expect(result.transcript).not.toContain("Verifying");
+        expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
+    }
+
+    it("a yes with no SPLITMIND_ADMIN_TOKEN goes on to the hidden token prompt (and sends nothing before it)", async () => {
+      save(SAVED);
+      const origin = await startCounting();
+
+      const result = await runTty("y\r", ["--origin", origin], null);
+
+      expect(result.transcript).toContain(QUESTION(origin, SAVED));
+      expect(result.transcript).toContain("Admin token (input hidden): ");
+      expect(result.transcript.indexOf("[y/N]")).toBeLessThan(result.transcript.indexOf("Admin token (input hidden)"));
+      expect(countedRequests).toEqual([]);
+    });
+
+    describe("round 2: a saved origin the last deploy did not report (no --origin)", () => {
+      it("asks the pinned question, naming the origin and the targets", async () => {
+        const origin = await startCounting();
+        save(origin, [WORKERS_DEV, "https://second.example"]);
+
+        const result = await runTty("n\r", []);
+
+        expect(result.transcript).toContain(TARGET_QUESTION(origin, `${WORKERS_DEV}, https://second.example`));
+        expect(result.transcript).toContain(DECLINED);
+        expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("an empty lastTargets is asked about too, with none", async () => {
+        const origin = await startCounting();
+        save(origin, []);
+
+        const result = await runTty("n\r", []);
+
+        expect(result.transcript).toContain(TARGET_QUESTION(origin, "none"));
+        expect(countedRequests).toEqual([]);
+      });
+
+      for (const answer of ["y", "YES"]) {
+        it(`${answer} continues: the run goes ahead against the saved origin`, async () => {
+          const origin = await startWorker({ proxyOpen: false });
+          save(origin, [WORKERS_DEV]);
+
+          const result = await runTty(`${answer}\r`, []);
+
+          expect(result.transcript).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+          expect(result.transcript).toContain(`Verifying ${origin}`);
+          expect(result.transcript).toContain("All 28 checks passed.");
+          expect(result.status).toBe(0);
+        });
+      }
+
+      for (const answer of ["", "maybe", "yep"]) {
+        it(`${JSON.stringify(answer)} does not continue: exit 2, nothing sent`, async () => {
+          const origin = await startCounting();
+          save(origin, [WORKERS_DEV]);
+
+          const result = await runTty(`${answer}\r`, []);
+
+          expect(result.transcript).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+          expect(result.transcript).toContain(DECLINED);
+          expect(result.status).toBe(2);
+          expect(countedRequests).toEqual([]);
+        });
+      }
+
+      it("Ctrl-D counts as no: exit 2 with the decline message", async () => {
+        const origin = await startCounting();
+        save(origin, [WORKERS_DEV]);
+
+        const result = await runTty("\u0004", []);
+
+        expect(result.transcript).toContain(DECLINED);
+        expect(result.transcript).not.toMatch(/unsettled/i);
+        expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("a yes with no SPLITMIND_ADMIN_TOKEN goes on to the hidden token prompt", async () => {
+        const origin = await startCounting();
+        save(origin, [WORKERS_DEV]);
+
+        const result = await runTty("y\r", [], null);
+
+        expect(result.transcript).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+        expect(result.transcript).toContain("Admin token (input hidden): ");
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("--trust-origin: no question, the run goes ahead", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        save(origin, [WORKERS_DEV]);
+
+        const result = await runTty("n\r", ["--trust-origin"]);
+
+        expect(result.transcript).not.toContain("[y/N]");
+        expect(result.transcript).toContain("All 28 checks passed.");
+        expect(result.status).toBe(0);
+      });
+
+      it("the saved origin is among lastTargets: no question", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        save(origin, [WORKERS_DEV, origin]);
+
+        const result = await runTty("n\r", []);
+
+        expect(result.transcript).not.toContain("[y/N]");
+        expect(result.transcript).toContain("All 28 checks passed.");
+      });
+
+      it("no lastTargets field (state from an older deploy): no question", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        save(origin);
+
+        const result = await runTty("n\r", []);
+
+        expect(result.transcript).not.toContain("[y/N]");
+        expect(result.transcript).toContain("All 28 checks passed.");
+      });
     });
 
     it("--trust-origin: no question, the run goes ahead", async () => {
@@ -1133,6 +1285,168 @@ describe("npm run verify asks before sending the admin token to an origin deploy
 
       expect(result.transcript).not.toContain("[y/N]");
       expect(result.transcript).toContain("All 28 checks passed.");
+    });
+  });
+
+  describe("round 2: a saved origin the last deploy did not report, not interactive (R1)", () => {
+    it("without --origin: exit 2 with the pinned message, no request, and no token prompt message", async () => {
+      save(SAVED, [WORKERS_DEV]);
+
+      const result = await run([], ADMIN, withRecorder());
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(SAVED, WORKERS_DEV));
+      expect(result.stdout).not.toContain("Verifying");
+      expect(recorded()).toEqual([]);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    });
+
+    it("the origin decision comes before the token one: with no token set the message is the same", async () => {
+      save(SAVED, [WORKERS_DEV]);
+
+      const result = await run([], null, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(SAVED, WORKERS_DEV));
+      expect(result.stderr).not.toContain("set SPLITMIND_ADMIN_TOKEN");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("lists several targets joined by a comma and a space", async () => {
+      save(SAVED, [WORKERS_DEV, "https://second.example"]);
+
+      const result = await run([], ADMIN, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(SAVED, `${WORKERS_DEV}, https://second.example`));
+    });
+
+    it("an empty lastTargets says none", async () => {
+      save(SAVED, []);
+
+      const result = await run([], ADMIN, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(SAVED, "none"));
+      expect(recorded()).toEqual([]);
+    });
+
+    it("a loopback saved origin is refused the same way and its server sees nothing", async () => {
+      const origin = await startCounting();
+      save(origin, [WORKERS_DEV]);
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NOT_TARGET(origin, WORKERS_DEV));
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("--trust-origin: proceeds, the token goes to the saved origin", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin, [WORKERS_DEV]);
+
+      const result = await run(["--trust-origin"]);
+
+      expect(result.stderr).not.toContain("was not among the last deploy's targets");
+      expect(result.stdout).toContain(`Verifying ${origin}`);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.status, result.stderr).toBe(0);
+    });
+
+    it("the saved origin is among lastTargets: unchanged, runs", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin, [WORKERS_DEV, origin]);
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+    });
+
+    it("a lastTargets entry with one trailing slash still counts as the origin", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin, [`${origin}/`]);
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stderr).not.toContain("was not among");
+    });
+
+    it("a saved origin with a trailing slash is compared without it", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(`${origin}/`, [origin]);
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stderr).not.toContain("was not among");
+    });
+
+    it("no lastTargets field (older state): unchanged, runs", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin);
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stderr).not.toContain("was not among");
+    });
+
+    it("an explicit --origin equal to the saved one is the user's own choice: no lastTargets question", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin, [WORKERS_DEV]);
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.stderr).not.toContain("was not among the last deploy's targets");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+    });
+  });
+
+  describe("round 2: stream close at the question (R2)", () => {
+    // SPLITMIND_TEST_INTERACTIVE with a non-empty SPLITMIND_WRANGLER is the same seam deploy uses: it makes verify ask
+    // although stdin is a pipe. The pipe is closed at once, so the question gets end of input.
+    async function runClosed(args: string[]) {
+      const child = spawn(process.execPath, [checkoutScript, ...args], {
+        env: childEnv(ADMIN, { SPLITMIND_TEST_INTERACTIVE: "1", SPLITMIND_WRANGLER: "/usr/bin/true" }),
+        cwd: dir,
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk));
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      child.stdin.end();
+      const status = await new Promise<number | null>((done) => child.on("close", done));
+      return { status, stdout, stderr };
+    }
+
+    it("a closed stdin at the --origin question is a no: exit 2, the decline message, nothing sent", async () => {
+      save(SAVED);
+      const origin = await startCounting();
+
+      const result = await runClosed(["--origin", origin]);
+
+      expect(result.stdout).toContain(QUESTION(origin, SAVED));
+      expect(result.stderr).toContain(DECLINED);
+      expect(result.stderr).not.toMatch(/unsettled/i);
+      expect(result.status).toBe(2);
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("a closed stdin at the lastTargets question is a no too", async () => {
+      const origin = await startCounting();
+      save(origin, [WORKERS_DEV]);
+
+      const result = await runClosed([]);
+
+      expect(result.stdout).toContain(TARGET_QUESTION(origin, WORKERS_DEV));
+      expect(result.stderr).toContain(DECLINED);
+      expect(result.stderr).not.toMatch(/unsettled/i);
+      expect(result.status).toBe(2);
+      expect(countedRequests).toEqual([]);
     });
   });
 
