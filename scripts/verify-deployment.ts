@@ -496,6 +496,9 @@ async function main(): Promise<number> {
     } else if (unreadable) {
       refusal = `verify: splitmind.local.json is unreadable (${unreadable}), so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
       question = `Send the admin token to ${origin}? splitmind.local.json is unreadable, so it cannot be checked against deploy's origin. [y/N] `;
+    } else if (savedState && !("origin" in savedState) && !("lastTargets" in savedState)) {
+      refusal = `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
+      question = `Send the admin token to ${origin}? splitmind.local.json has no saved origin or targets, so it cannot be checked against deploy's origin. [y/N] `;
     } else if (originMismatch(values.origin, saved)) {
       refusal = `verify: --origin ${origin} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
       question = `Send the admin token to ${origin}? It is not the origin saved by deploy (${saved}). [y/N] `;

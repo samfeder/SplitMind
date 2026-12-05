@@ -977,15 +977,20 @@ describe("npm run verify asks before sending the admin token to an origin deploy
   });
 
   describe("A6 (control): nothing to ask about", () => {
-    it("no saved origin: --origin is used as before", async () => {
+    // #229: a state file with neither origin nor lastTargets no longer counts as "nothing to ask about"; it is refused.
+    it("a file with no origin and no lastTargets: --origin is refused, not used (#229), and nothing is sent", async () => {
       save(undefined);
-      const origin = await startWorker({ proxyOpen: false });
+      const origin = await startCounting();
 
       const result = await run(["--origin", origin]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(
+        `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`,
+      );
+      expect(result.stdout).not.toContain("Verifying");
       expect(result.stderr).not.toContain("saved by deploy");
+      expect(countedRequests).toEqual([]);
     });
 
     it("no splitmind.local.json at all: --origin is used as before", async () => {
@@ -1349,14 +1354,19 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       expect(result.transcript).toContain("All 28 checks passed.");
     });
 
-    it("no saved origin: no question", async () => {
+    // #229: no origin and no lastTargets in the file now asks (the unvouched question), and "n" is a refusal.
+    it("a file with no origin and no lastTargets: asks the unvouched question; n sends nothing (#229)", async () => {
       save(undefined);
-      const origin = await startWorker({ proxyOpen: false });
+      const origin = await startCounting();
 
       const result = await runTty("n\r", ["--origin", origin]);
 
-      expect(result.transcript).not.toContain("[y/N]");
-      expect(result.transcript).toContain("All 28 checks passed.");
+      expect(result.transcript).toContain(
+        `Send the admin token to ${origin}? splitmind.local.json has no saved origin or targets, so it cannot be checked against deploy's origin. [y/N] `,
+      );
+      expect(result.transcript).not.toContain("All 28 checks passed.");
+      expect(result.status).toBe(2);
+      expect(countedRequests).toEqual([]);
     });
   });
 
@@ -2362,15 +2372,20 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
     });
 
     describe("controls: a file that is readable is not unreadable", () => {
-      it("an object with no origin and --origin: runs, no question", async () => {
+      // #229: an object with neither origin nor lastTargets is readable (not "unreadable") but unvouched: refused.
+      it("an object with no origin and no lastTargets and --origin: not 'unreadable', but refused as unvouched (#229)", async () => {
         writeRaw('{"workerName":"splitmind"}');
-        const origin = await startWorker({ proxyOpen: false });
+        const origin = await startCounting();
 
         const result = await run(["--origin", origin]);
 
-        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.status, result.stdout + result.stderr).toBe(2);
         expect(result.stderr).not.toContain("unreadable");
+        expect(result.stderr).toContain(
+          `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`,
+        );
         expect(result.stdout + result.stderr).not.toContain("[y/N]");
+        expect(countedRequests).toEqual([]);
       });
 
       it("an empty object and no --origin: the usual 'deploy first' message, not 'unreadable'", async () => {
@@ -2590,14 +2605,17 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
       expect(result.stderr).not.toContain("was not among");
     });
 
-    it("no lastTargets field and no saved origin: --origin runs as before (control: only a list holds it)", async () => {
+    // #229: it is the lastTargets refusal that does not apply here (no list to hold --origin against); the file is unvouched instead.
+    it("no lastTargets field and no saved origin: not the lastTargets refusal; refused as unvouched instead (#229)", async () => {
       save(undefined);
-      const origin = await startWorker({ proxyOpen: false });
+      const origin = await startCounting();
 
       const result = await run(["--origin", origin]);
 
-      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.status, result.stdout + result.stderr).toBe(2);
       expect(result.stderr).not.toContain("was not among");
+      expect(result.stderr).toContain(`verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked`);
+      expect(countedRequests).toEqual([]);
     });
 
     it("a lastTargets list but no origin anywhere keeps the 'deploy first' message (control)", async () => {
@@ -2642,6 +2660,241 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
         expect(result.stdout).toContain(TARGET_QUESTION(origin, "none"));
         expect(result.stderr).toContain(DECLINED);
         expect(result.status).toBe(2);
+        expect(countedRequests).toEqual([]);
+      });
+    });
+  });
+
+  // #229: a file that is readable but holds neither `origin` nor `lastTargets` cannot vouch for --origin (deploy has
+  // written lastTargets since #204/#213, so such a file is stale or hand-edited). It is asked about, like an unreadable one.
+  describe("npm run verify: a state file with neither origin nor lastTargets asks (#229)", () => {
+    const UNVOUCHED_REFUSAL = (origin: string) =>
+      `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
+    const UNVOUCHED_QUESTION = (origin: string) =>
+      `Send the admin token to ${origin}? splitmind.local.json has no saved origin or targets, so it cannot be checked against deploy's origin. [y/N] `;
+    const DEPLOY_FIRST = "verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one";
+
+    // Readable objects with neither key.
+    const UNVOUCHED: [string, string][] = [
+      ["an empty object", "{}"],
+      ["a failed-early deploy (workerName and d1 only)", '{"workerName":"x","d1":{"name":"x-db","id":"1"}}'],
+      ["a workerName only", '{"workerName":"splitmind"}'],
+    ];
+
+    describe("A1: not interactive, no --trust-origin: exit 2 with the pinned text, and the server sees nothing", () => {
+      for (const [label, content] of UNVOUCHED) {
+        it(`${label}`, async () => {
+          writeRaw(content);
+          const origin = await startCounting();
+
+          const result = await run(["--origin", origin]);
+
+          expect(result.status, result.stdout + result.stderr).toBe(2);
+          expect(result.stderr).toContain(UNVOUCHED_REFUSAL(origin));
+          expect(result.stdout).not.toContain("Verifying");
+          expect(result.stdout + result.stderr).not.toContain("[y/N]");
+          expect(countedRequests).toEqual([]);
+          expect(result.stdout + result.stderr).not.toContain(ADMIN);
+          noCrash(result.stderr);
+        });
+      }
+
+      it("the same on a hosted origin with the recorder: nothing leaves the machine", async () => {
+        writeRaw("{}");
+
+        const result = await run(["--origin", "https://other.example"], { recorder: true });
+
+        expect(result.status, result.stdout + result.stderr).toBe(2);
+        expect(result.stderr).toContain(UNVOUCHED_REFUSAL("https://other.example"));
+        expect(recorded()).toEqual([]);
+      });
+
+      it("it is not the unreadable text and not the lastTargets text", async () => {
+        writeRaw("{}");
+
+        const result = await run(["--origin", "https://other.example"], { recorder: true });
+
+        expect(result.stderr).not.toContain("unreadable");
+        expect(result.stderr).not.toContain("was not among the last deploy's targets");
+        expect(result.stderr).not.toContain("is not the origin saved by deploy");
+      });
+
+      it("an --origin that is not canonical is still refused as such first", async () => {
+        writeRaw("{}");
+
+        const result = await run(["--origin", "http://example.com"], { recorder: true });
+
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain("verify: --origin http://example.com: use https (plain http only for 127.0.0.1 or [::1])");
+        expect(result.stderr).not.toContain("no saved origin or targets");
+        expect(recorded()).toEqual([]);
+      });
+    });
+
+    describe("A2: interactive (the stdin seam)", () => {
+      for (const [label, content] of UNVOUCHED) {
+        it(`${label}: the pinned question is shown, naming the origin`, async () => {
+          writeRaw(content);
+          const origin = await startCounting();
+
+          const result = await run(["--origin", origin], { input: "n\n" });
+
+          expect(result.stdout).toContain(UNVOUCHED_QUESTION(origin));
+          expect(result.stdout + result.stderr).not.toContain(ADMIN);
+        });
+      }
+
+      for (const [label, input] of [
+        ["n", "n\n"],
+        ["an empty line", "\n"],
+        ["a closed stdin (^D)", ""],
+        ["no", "no\n"],
+        ["something else", "maybe\n"],
+      ] as const) {
+        it(`${label}: declined, exit 2, nothing sent`, async () => {
+          writeRaw("{}");
+          const origin = await startCounting();
+
+          const result = await run(["--origin", origin], { input });
+
+          expect(result.stdout).toContain(UNVOUCHED_QUESTION(origin));
+          expect(result.stderr).toContain(DECLINED);
+          expect(result.status).toBe(2);
+          expect(result.stdout).not.toContain("Verifying");
+          expect(countedRequests).toEqual([]);
+        });
+      }
+
+      for (const answer of ["y", "yes", "YES"]) {
+        it(`${answer}: the run goes ahead against the given origin`, async () => {
+          writeRaw('{"workerName":"x","d1":{"name":"x-db","id":"1"}}');
+          const origin = await startWorker({ proxyOpen: false });
+
+          const result = await run(["--origin", origin], { input: `${answer}\n` });
+
+          expect(result.stdout).toContain(UNVOUCHED_QUESTION(origin));
+          expect(result.stdout).toContain("All 28 checks passed.");
+          expect(result.status, result.stderr).toBe(0);
+          expect(deletedTokens).toEqual(["token-1"]);
+        });
+      }
+    });
+
+    describe("A3: controls", () => {
+      for (const [label, content] of UNVOUCHED) {
+        it(`${label} with --trust-origin: runs, no question`, async () => {
+          writeRaw(content);
+          const origin = await startWorker({ proxyOpen: false });
+
+          const result = await run(["--origin", origin, "--trust-origin"]);
+
+          expect(result.status, result.stdout + result.stderr).toBe(0);
+          expect(result.stdout).toContain(`Verifying ${origin}`);
+          expect(result.stdout).toContain("All 28 checks passed.");
+          expect(result.stdout + result.stderr).not.toContain("[y/N]");
+          expect(result.stderr).not.toContain("no saved origin or targets");
+        });
+      }
+
+      it("--trust-origin interactive: no question at all, even with 'n' on stdin", async () => {
+        writeRaw("{}");
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await run(["--origin", origin, "--trust-origin"], { input: "n\n" });
+
+        expect(result.stdout).not.toContain("[y/N]");
+        expect(result.stdout).toContain("All 28 checks passed.");
+        expect(result.status).toBe(0);
+      });
+
+      it("no --origin: unchanged, the 'deploy first' message", async () => {
+        writeRaw("{}");
+
+        const result = await run([], { recorder: true });
+
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain(DEPLOY_FIRST);
+        expect(result.stderr).not.toContain("no saved origin or targets");
+        expect(recorded()).toEqual([]);
+      });
+
+      it("a missing file with --origin: runs with no question", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await run(["--origin", origin]);
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout + result.stderr).not.toContain("[y/N]");
+        expect(result.stderr).not.toContain("no saved origin or targets");
+      });
+
+      it("a missing file with --origin, interactive: still no question", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await run(["--origin", origin], { input: "n\n" });
+
+        expect(result.stdout).not.toContain("[y/N]");
+        expect(result.stdout).toContain("All 28 checks passed.");
+        expect(result.status).toBe(0);
+      });
+
+      it("lastTargets [] with no origin: the existing lastTargets refusal, not the new text", async () => {
+        writeRaw('{"lastTargets":[]}');
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin]);
+
+        expect(result.status, result.stdout + result.stderr).toBe(2);
+        expect(result.stderr).toContain(
+          `verify: ${origin} was not among the last deploy's targets (none); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`,
+        );
+        expect(result.stderr).not.toContain("no saved origin or targets");
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("lastTargets [] with no origin, interactive: the existing target question, not the new one", async () => {
+        writeRaw('{"lastTargets":[]}');
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin], { input: "n\n" });
+
+        expect(result.stdout).toContain(TARGET_QUESTION(origin, "none"));
+        expect(result.stdout).not.toContain("no saved origin or targets");
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("a saved origin equal to --origin: runs, no question", async () => {
+        const origin = await startWorker({ proxyOpen: false });
+        writeRaw(JSON.stringify({ origin }));
+
+        const result = await run(["--origin", origin]);
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout + result.stderr).not.toContain("[y/N]");
+        expect(result.stderr).not.toContain("no saved origin or targets");
+      });
+
+      it("a saved origin that differs from --origin: the existing mismatch refusal, not the new text", async () => {
+        save("https://saved.example");
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin]);
+
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain(`verify: --origin ${origin} is not the origin saved by deploy (https://saved.example);`);
+        expect(result.stderr).not.toContain("no saved origin or targets");
+        expect(countedRequests).toEqual([]);
+      });
+
+      it("an unreadable file keeps its own text, not the new one", async () => {
+        writeRaw("{not json");
+        const origin = await startCounting();
+
+        const result = await run(["--origin", origin]);
+
+        expect(result.status).toBe(2);
+        expect(result.stderr).toContain(UNREADABLE_REFUSAL("not valid JSON", origin));
+        expect(result.stderr).not.toContain("no saved origin or targets");
         expect(countedRequests).toEqual([]);
       });
     });
