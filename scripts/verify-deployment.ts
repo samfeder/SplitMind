@@ -316,16 +316,19 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
 
     // Blocked ids sit inside an allowed provider (e.g. gmail.* minus mailbox settings), so the block must win.
     if (blocked.length > 0) {
+      const isBlocked = (result: { json?: { errorCode?: string } }) => result.json?.errorCode === "action_blocked";
       const codes: string[] = [];
+      const allBlocked: boolean[] = [];
       const notBlocked: number[] = [];
       for (const actionId of blocked) {
         const refused = await request(origin, "POST", `/v1/actions/${encodeURIComponent(actionId)}`, token, {});
         codes.push(`${actionId}=${describe(refused)}`);
-        if (refused.json?.errorCode !== "action_blocked") notBlocked.push(refused.status);
+        allBlocked.push(isBlocked(refused));
+        if (!isBlocked(refused)) notBlocked.push(refused.status);
       }
       check(
         `the ${blocked.length} blocked action(s) are refused by policy`,
-        codes.every((code) => code.endsWith(" action_blocked")),
+        allBlocked.every(Boolean),
         codes.join(", "),
         // An auth failure only when every answer that was not action_blocked was a 401; a mixed run is a plain failure.
         notBlocked.length > 0 && notBlocked.every((status) => status === 401) ? { status: 401, carried: "runtime" } : undefined,
