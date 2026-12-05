@@ -859,7 +859,7 @@ function putGenerated(name: string, value: string): void {
 async function checkHealth(origin: string): Promise<boolean> {
   for (let attempt = 1; attempt <= 5; attempt++) {
     try {
-      const response = await fetch(`${origin}/health`);
+      const response = await fetch(new URL("/health", origin));
       const body = await response.text();
       console.log(`    GET /health -> ${response.status} ${body.trim()}`);
       if (response.status === 200 && body.trim() === '{"ok":true}') return true;
@@ -1001,10 +1001,11 @@ async function main(): Promise<number> {
   // custom domain is never among the targets here (a test pins the wrangler version; see tests/deploy.test.ts).
   const targets = lastRecord?.targets ?? [];
   const isTarget = targets.includes(state.origin);
+  const cannotVerifyLine = `==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`;
   const skippedLine = `==> Deployed, but verify did not run. If ${state.origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
   if (!adminToken) {
-    if (originProblem(state.origin, { loopbackHttp: false })) {
-      console.log(`==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`);
+    if (originProblem(state.origin, { loopbackHttp: true })) {
+      console.log(cannotVerifyLine);
       return 0;
     }
     console.log(isTarget ? "==> Deployed. Run npm run verify to check it (it asks for the admin token)." : skippedLine);
@@ -1013,7 +1014,7 @@ async function main(): Promise<number> {
   const verifyOriginError = originProblem(state.origin, { loopbackHttp: false });
   if (verifyOriginError) {
     console.error(`deploy: not running verify against ${state.origin}: ${verifyOriginError}`);
-    console.log(`==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`);
+    console.log(cannotVerifyLine);
     return 0;
   }
   if (!isTarget) {
