@@ -4,7 +4,8 @@
 // Prints one PASS/FAIL line per check; exits non-zero on any FAIL.
 //
 // Usage: node scripts/verify-deployment.ts [--origin <url>] [--trust-origin]
-//   --origin        Worker origin (default: the one saved in splitmind.local.json by scripts/deploy.ts).
+//   --origin        Worker origin, canonical (default: the one saved in splitmind.local.json by scripts/deploy.ts).
+//                   https, or plain http only for 127.0.0.1 or [::1] (loopback IPs only).
 //   --trust-origin  Send the admin token to an --origin that differs from the saved one, without asking.
 //
 // It needs the admin token to create one temporary runtime token, which it deletes before exiting. The admin token
@@ -14,7 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { allowlistedProviders, blockedActions, isInteractive, tokenCharsProblem } from "./deploy.ts";
+import { allowlistedProviders, blockedActions, isInteractive, originProblem, tokenCharsProblem } from "./deploy.ts";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -144,27 +145,16 @@ async function formPost(
   }
 }
 
-/**
- * True when the admin token may be sent to this origin: https://host with no path, or plain http only to a loopback
- * host (which never leaves the machine). Parsed, so userinfo and lookalike hosts such as http://127.0.0.1.evil fail.
- */
+/** True when the admin token may be sent to this origin (see originProblem in deploy.ts). */
 export function tokenSafeOrigin(origin: string): boolean {
-  if (!/^https?:\/\/[^/?#@\\\s]+$/.test(origin)) return false;
-  let url: URL;
-  try {
-    url = new URL(origin);
-  } catch {
-    return false;
-  }
-  if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return false;
-  if (url.protocol === "https:") return true;
-  return url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  return originProblem(origin, { loopbackHttp: true }) === undefined;
 }
 
 export async function verify(origin: string, adminToken: string): Promise<Check[]> {
   const tokenProblem = tokenCharsProblem(adminToken);
   if (tokenProblem) throw new Error(`the admin token is not usable: ${tokenProblem}`);
-  if (!tokenSafeOrigin(origin)) throw new Error(`refusing to send the admin token to ${origin}: use https`);
+  const originError = originProblem(origin, { loopbackHttp: true });
+  if (originError) throw new Error(`refusing to send the admin token to ${origin}: ${originError}`);
   // The providers the deployment should offer are the ones its template allowlists.
   const template = readFileSync(join(root, "wrangler.template.jsonc"), "utf8");
   const expected = allowlistedProviders(template);
@@ -434,8 +424,13 @@ async function main(): Promise<number> {
     : undefined;
   const saved = savedState?.origin?.replace(/\/$/, "");
   const origin = values.origin ?? saved;
-  if (!origin || !tokenSafeOrigin(origin)) {
+  if (!origin) {
     console.error("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
+    return 2;
+  }
+  const originError = originProblem(origin, { loopbackHttp: true });
+  if (originError) {
+    console.error(values.origin ? `verify: --origin ${origin}: ${originError}` : `verify: the saved origin ${origin}: ${originError}`);
     return 2;
   }
 

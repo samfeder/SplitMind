@@ -2,10 +2,10 @@ import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanPastedSecret, verify as verifyDeployment } from "../scripts/verify-deployment.ts";
+import { cleanPastedSecret, tokenSafeOrigin, verify as verifyDeployment } from "../scripts/verify-deployment.ts";
 
 // Runs the real scripts/verify-deployment.ts against a stand-in Worker: a local HTTP server that answers like
 // OpenConnector does. One variant follows the SplitMind policy; the other leaves the raw proxy open.
@@ -594,23 +594,30 @@ describe("verify() guards the admin token itself (#208)", () => {
   });
 
   describe("the origin", () => {
-    const refused = (origin: string) => `refusing to send the admin token to ${origin}: use https`;
+    const refused = (origin: string, problem: string) => `refusing to send the admin token to ${origin}: ${problem}`;
+    // #213: the problem text now comes from the one shared predicate. Plain http is for 127.0.0.1 and [::1] only, and an
+    // origin that `new URL` would rewrite (userinfo here) is named in its canonical form instead.
+    const HTTP_ONLY_LOOPBACK = "use https (plain http only for 127.0.0.1 or [::1])";
 
-    const unsafeOrigins = [
-      "http://example.invalid",
-      "http://example.invalid:8080",
-      "http://example.com",
-      "http://127.0.0.1.example.invalid",
-      "http://localhost.example.invalid",
-      "http://localhost@example.invalid",
-      "http://127.0.0.1@example.invalid",
-      "http://[::1]@example.invalid",
-      "http://localhostx",
-      "http://10.0.0.5",
+    const unsafeOrigins: [string, string][] = [
+      ["http://example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://example.invalid:8080", HTTP_ONLY_LOOPBACK],
+      ["http://example.com", HTTP_ONLY_LOOPBACK],
+      ["http://127.0.0.1.example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://localhost.example.invalid", HTTP_ONLY_LOOPBACK],
+      // R1 (round 2): the canonical form http://example.invalid would itself be refused, so no hint toward it.
+      ["http://localhost@example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://127.0.0.1@example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://[::1]@example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://Example.com", HTTP_ONLY_LOOPBACK],
+      ["http://[::ffff:127.0.0.1]", HTTP_ONLY_LOOPBACK],
+      ["http://[::ffff:127.0.0.1]:8787", HTTP_ONLY_LOOPBACK],
+      ["http://localhostx", HTTP_ONLY_LOOPBACK],
+      ["http://10.0.0.5", HTTP_ONLY_LOOPBACK],
     ];
 
-    for (const origin of unsafeOrigins) {
-      it(`rejects ${origin} before any request, naming it and saying to use https`, async () => {
+    for (const [origin, problem] of unsafeOrigins) {
+      it(`rejects ${origin} before any request, naming it and giving the shared predicate's problem`, async () => {
         const { urls } = watchFetch();
 
         const failure = await verifyDeployment(origin, ADMIN).then(
@@ -619,7 +626,7 @@ describe("verify() guards the admin token itself (#208)", () => {
         );
 
         expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
-        expect(failure!.message).toBe(refused(origin));
+        expect(failure!.message).toBe(refused(origin, problem));
         expect(failure!.message).not.toContain(ADMIN);
         expect(urls).toEqual([]);
       });
@@ -647,29 +654,33 @@ describe("verify() guards the admin token itself (#208)", () => {
       expect(seen.some((request) => request.authorization === `Bearer ${ADMIN}`)).toBe(true);
     });
 
-    it("accepts http://localhost:<port> (loopback never leaves the machine)", async () => {
+    it("accepts http://127.0.0.1:<port> (loopback never leaves the machine)", async () => {
       const origin = await startWorker({ proxyOpen: false });
-      const localhost = origin.replace("127.0.0.1", "localhost");
+      expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
 
-      const checks = await verifyDeployment(localhost, ADMIN);
+      const checks = await verifyDeployment(origin, ADMIN);
 
-      // The stand-in names 127.0.0.1 as its issuer, so only that one check differs; every request was still sent.
       expect(checks).toHaveLength(28);
-      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual(["OAuth discovery names this origin as issuer"]);
+      expect(checks.filter((check) => !check.ok)).toEqual([]);
       expect(deletedTokens).toEqual(["token-1"]);
     });
 
-    it("accepts http://[::1]:<port> (loopback)", async () => {
+    // Whether this machine has an IPv6 loopback address, decided when the file is collected so a machine without one
+    // reports the test as skipped instead of passing it without running anything (#213).
+    const hasIpv6Loopback = Object.values(networkInterfaces())
+      .flat()
+      .some((address) => address?.address === "::1");
+
+    it.skipIf(!hasIpv6Loopback)("accepts http://[::1]:<port> (loopback)", async () => {
       const requests: string[] = [];
       const v6 = createServer((request, response) => {
         requests.push(`${request.method} ${request.url} ${request.headers.authorization ?? ""}`);
         send(response, 500, { unexpected: request.url });
       });
-      const listening = await new Promise<boolean>((done) => {
-        v6.once("error", () => done(false));
-        v6.listen(0, "::1", () => done(true));
+      await new Promise<void>((done, fail) => {
+        v6.once("error", fail);
+        v6.listen(0, "::1", done);
       });
-      if (!listening) return; // no IPv6 loopback on this machine
       try {
         const port = (v6.address() as AddressInfo).port;
 
@@ -702,27 +713,33 @@ describe("npm run verify (main) applies the same origin and token rules (#208)",
     return { status, stdout, stderr };
   }
 
-  for (const origin of ["http://example.com", "http://example.invalid", "http://localhost.example.invalid", "http://localhost@example.invalid"]) {
-    it(`--origin ${origin} exits 2 with the https hint, before printing or sending anything`, async () => {
+  const MAIN_PROBLEMS: [string, string][] = [
+    ["http://example.com", "use https (plain http only for 127.0.0.1 or [::1])"],
+    ["http://example.invalid", "use https (plain http only for 127.0.0.1 or [::1])"],
+    ["http://localhost.example.invalid", "use https (plain http only for 127.0.0.1 or [::1])"],
+    ["http://localhost@example.invalid", "use https (plain http only for 127.0.0.1 or [::1])"],
+    ["http://[::ffff:127.0.0.1]", "use https (plain http only for 127.0.0.1 or [::1])"],
+  ];
+  for (const [origin, problem] of MAIN_PROBLEMS) {
+    it(`--origin ${origin} exits 2 naming the problem (#213), before printing or sending anything`, async () => {
       const result = await runWith(["--origin", origin], ADMIN);
 
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("verify: pass --origin https://<host> (no path)");
+      expect(result.stderr).toContain(`verify: --origin ${origin}: ${problem}`);
       expect(result.stdout).not.toContain("Verifying");
       expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
       expect(result.stdout + result.stderr).not.toContain(ADMIN);
     });
   }
 
-  it("--origin http://localhost:<port> is still accepted (loopback) and the run goes ahead", async () => {
+  it("--origin http://127.0.0.1:<port> is still accepted (loopback) and the run goes ahead", async () => {
     const origin = await startWorker({ proxyOpen: false });
 
-    const result = await runWith(["--origin", origin.replace("127.0.0.1", "localhost")], ADMIN);
+    const result = await runWith(["--origin", origin], ADMIN);
 
-    // Exit 1, not 2: it ran (the stand-in's issuer says 127.0.0.1, so one check fails) instead of refusing the origin.
-    expect(result.status, result.stderr).toBe(1);
-    expect(result.stdout).toContain("Verifying http://localhost:");
-    expect(result.stdout).toContain("1 of 28 checks failed.");
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Verifying http://127.0.0.1:");
+    expect(result.stdout).toContain("All 28 checks passed.");
     expect(deletedTokens).toEqual(["token-1"]);
   });
 
@@ -951,7 +968,7 @@ describe("npm run verify asks before sending the admin token to an origin deploy
       const result = await run(["--origin", "http://other.example", "--trust-origin"], ADMIN, withRecorder());
 
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("verify: pass --origin https://<host> (no path)");
+      expect(result.stderr).toContain("verify: --origin http://other.example: use https (plain http only for 127.0.0.1 or [::1])");
       expect(recorded()).toEqual([]);
     });
   });
@@ -1618,6 +1635,416 @@ describe("npm run verify asks before sending the admin token to an origin deploy
 
     it("docs/guardrails.md, where the verify flags are listed, mentions --trust-origin", () => {
       expect(readFileSync(join(repoRoot, "docs/guardrails.md"), "utf8")).toContain("--trust-origin");
+    });
+  });
+});
+
+// #213: deploy and verify share ONE origin predicate (originProblem in scripts/deploy.ts). verify() sends the admin token
+// to exactly the string it is given, so that string must be the canonical origin `new URL` would give back, and plain http
+// is for the loopback IPs only (`localhost` goes through the OS resolver, so it is not guaranteed to be loopback).
+describe("verify and npm run verify check the origin with the shared predicate (#213)", () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const HTTP_ONLY_LOOPBACK = "use https (plain http only for 127.0.0.1 or [::1])";
+  const CANONICAL = "not in canonical form; use https://b.example";
+  const refusedMessage = (origin: string, problem: string) => `refusing to send the admin token to ${origin}: ${problem}`;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Every fetch verify() makes, passed through to the real fetch (so a stand-in server still answers). */
+  function watchFetch() {
+    const real = globalThis.fetch;
+    const urls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      urls.push(String(input instanceof Request ? input.url : input));
+      return real(input, init);
+    });
+    return urls;
+  }
+
+  async function failureOf(origin: string): Promise<Error | undefined> {
+    return verifyDeployment(origin, ADMIN).then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    );
+  }
+
+  describe("A4: verify() refuses an origin that is not exactly what fetch would request", () => {
+    // An https origin that is otherwise fine, carrying one thing `new URL` would drop, rewrite or move.
+    const rewritten: [string, string][] = [
+      ["a path", "https://b.example/mcp"],
+      ["a trailing slash", "https://b.example/"],
+      ["userinfo", "https://a@b.example"],
+      ["userinfo with a password", "https://user:secret@b.example"],
+      ["a query", "https://b.example?x"],
+      ["a hash", "https://b.example#x"],
+      ["a backslash path", "https://b.example\\x"],
+      ["an upper-case host", "https://B.example"],
+      ["the default port", "https://b.example:443"],
+      ["a trailing newline", "https://b.example\n"],
+      ["a trailing control character", "https://b.example\u0001"],
+      ["a trailing carriage return and newline", "https://b.example\r\n"],
+      ["a tab inside the host", "https://b.\texample"],
+      ["a leading space", " https://b.example"],
+      ["an upper-case scheme", "HTTPS://b.example"],
+    ];
+
+    for (const [label, origin] of rewritten) {
+      it(`${label}: throws the canonical-form problem and makes no request`, async () => {
+        const urls = watchFetch();
+
+        const failure = await failureOf(origin);
+
+        expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
+        expect(failure!.message).toBe(refusedMessage(origin, CANONICAL));
+        expect(failure!.message).not.toContain(ADMIN);
+        expect(urls).toEqual([]);
+      });
+    }
+
+    it("the problem names the canonical origin and nothing else from the input (a password is never repeated as a hint)", async () => {
+      watchFetch();
+
+      const failure = await failureOf("https://user:secret@b.example/path?token=abc#frag");
+
+      // The message names the origin it was given (that is pinned), and the hint after the colon is only the canonical form.
+      const hint = failure!.message.slice(failure!.message.lastIndexOf(": ") + 2);
+      expect(hint).toBe("not in canonical form; use https://b.example");
+      expect(hint).not.toMatch(/secret|token|abc|frag|user/);
+    });
+
+    it("an origin that is not a URL origin at all is refused with that problem, and no request is made", async () => {
+      const urls = watchFetch();
+      for (const origin of ["", "b.example", "https://", "not a url", "file:///etc/passwd", "data:text/plain,x"]) {
+        const failure = await failureOf(origin);
+
+        expect(failure, JSON.stringify(origin)).toBeInstanceOf(Error);
+        expect(failure!.message, JSON.stringify(origin)).toBe(refusedMessage(origin, "not a URL origin"));
+      }
+      expect(urls).toEqual([]);
+    });
+
+    it("another scheme is refused with 'use https'", async () => {
+      const urls = watchFetch();
+      for (const origin of ["ftp://b.example", "ws://b.example", "wss://b.example"]) {
+        const failure = await failureOf(origin);
+
+        expect(failure!.message, origin).toBe(refusedMessage(origin, "use https"));
+      }
+      expect(urls).toEqual([]);
+    });
+
+    it("a loopback IP that is not 127.0.0.1 or [::1] still needs https", async () => {
+      const urls = watchFetch();
+      for (const origin of ["http://127.0.0.2", "http://0.0.0.0", "http://[::ffff:127.0.0.1]"]) {
+        const failure = await failureOf(origin);
+
+        expect(failure!.message, origin).toBe(refusedMessage(origin, HTTP_ONLY_LOOPBACK));
+      }
+      // The same loopback host written in a non-canonical way is told its canonical form, which verify does accept.
+      for (const origin of ["http://127.0.0.1:80", "http://2130706433", "http://127.1"]) {
+        const failure = await failureOf(origin);
+
+        expect(failure!.message, origin).toBe(refusedMessage(origin, "not in canonical form; use http://127.0.0.1"));
+      }
+      expect(urls).toEqual([]);
+    });
+
+    it("an https origin in canonical form still goes through (control: the request is made, with the bearer header)", async () => {
+      const seen: { url: string; authorization: string | null }[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        seen.push({ url: String(input instanceof Request ? input.url : input), authorization: new Headers(init?.headers).get("authorization") });
+        return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });
+      });
+
+      const outcome = await failureOf("https://b.example:8443");
+
+      expect(outcome?.message ?? "").not.toMatch(/refusing|not usable/);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.every((request) => request.url.startsWith("https://b.example:8443/"))).toBe(true);
+      expect(seen.some((request) => request.authorization === `Bearer ${ADMIN}`)).toBe(true);
+    });
+  });
+
+  describe("A3: plain http is for 127.0.0.1 and [::1] only", () => {
+    it("http://localhost:<port> is refused, naming the loopback IPs, with no request made", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      const localhost = origin.replace("127.0.0.1", "localhost");
+      expect(localhost).toMatch(/^http:\/\/localhost:\d+$/);
+      const urls = watchFetch();
+
+      const failure = await failureOf(localhost);
+
+      expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
+      expect(failure!.message).toBe(refusedMessage(localhost, HTTP_ONLY_LOOPBACK));
+      expect(urls).toEqual([]);
+      expect(deletedTokens).toEqual([]);
+      expect(toolCalls).toEqual([]);
+      expect(oauthRequests).toEqual([]);
+    });
+
+    it("http://localhost with no port is refused the same way", async () => {
+      const urls = watchFetch();
+
+      const failure = await failureOf("http://localhost");
+
+      expect(failure!.message).toBe(refusedMessage("http://localhost", HTTP_ONLY_LOOPBACK));
+      expect(urls).toEqual([]);
+    });
+
+    it("http://127.0.0.1:<port> still works: every check runs and passes (control)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      const urls = watchFetch();
+
+      const checks = await verifyDeployment(origin, ADMIN);
+
+      expect(checks).toHaveLength(28);
+      expect(checks.filter((check) => !check.ok)).toEqual([]);
+      expect(urls.length).toBeGreaterThan(0);
+      expect(urls.every((url) => url.startsWith(`${origin}/`))).toBe(true);
+    });
+
+    it("https://localhost is not an http origin: the scheme is the safe one, so it is accepted (control)", async () => {
+      const seen: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        seen.push(String(input instanceof Request ? input.url : input));
+        return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });
+      });
+
+      const outcome = await failureOf("https://localhost:8443");
+
+      expect(outcome?.message ?? "").not.toMatch(/refusing/);
+      expect(seen.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe("tokenSafeOrigin keeps its name and answers exactly when the predicate has no problem (verify side: loopback http allowed)", () => {
+    const accepted = [
+      "https://b.example",
+      "https://b.example:8443",
+      "https://localhost:8443",
+      "https://[::1]:8443",
+      "https://xn--bcher-kva.example",
+      "http://127.0.0.1",
+      "http://127.0.0.1:8787",
+      "http://[::1]",
+      "http://[::1]:8787",
+    ];
+    const refused = [
+      "http://localhost",
+      "http://localhost:8787",
+      "http://example.com",
+      "http://127.0.0.2",
+      "https://a@b.example",
+      "https://b.example/",
+      "https://b.example/mcp",
+      "https://b.example?x",
+      "https://b.example#x",
+      "https://B.example",
+      "https://b.example:443",
+      "https://b.example\n",
+      "https://bücher.example",
+      "http://127.0.0.1:80",
+      "http://[0:0:0:0:0:0:0:1]",
+      "ftp://b.example",
+      "file:///etc/passwd",
+      "",
+      "b.example",
+    ];
+
+    for (const origin of accepted) {
+      it(`accepts ${JSON.stringify(origin)}`, () => {
+        expect(tokenSafeOrigin(origin)).toBe(true);
+      });
+    }
+    for (const origin of refused) {
+      it(`refuses ${JSON.stringify(origin)}`, () => {
+        expect(tokenSafeOrigin(origin)).toBe(false);
+      });
+    }
+  });
+
+  describe("A6: npm run verify refuses a bad origin, saved or given, before sending anything", () => {
+    let dir: string;
+    let checkoutScript: string;
+    let requestLog: string;
+    let recorder: string;
+
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "splitmind-verify-213-"));
+      mkdirSync(join(dir, "scripts"));
+      for (const file of ["scripts/verify-deployment.ts", "scripts/deploy.ts", "wrangler.template.jsonc"]) copyFileSync(join(repoRoot, file), join(dir, file));
+      checkoutScript = join(dir, "scripts/verify-deployment.ts");
+      requestLog = join(dir, "requests.ndjson");
+      recorder = join(dir, "recorder.mjs");
+      // Replaces fetch with a recorder that answers 500 to everything, so no run can reach a real host.
+      writeFileSync(
+        recorder,
+        [
+          'import { appendFileSync } from "node:fs";',
+          "globalThis.fetch = async (input, init = {}) => {",
+          '  const authorization = new Headers(init.headers || {}).get("authorization") || "";',
+          "  appendFileSync(process.env.REQUEST_LOG, JSON.stringify({ url: String(input), authorization }) + String.fromCharCode(10));",
+          '  return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });',
+          "};",
+          "",
+        ].join("\n"),
+      );
+    });
+
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const save = (origin: string | undefined) =>
+      writeFileSync(join(dir, "splitmind.local.json"), JSON.stringify({ workerName: "splitmind", ...(origin === undefined ? {} : { origin }) }));
+
+    const recorded = () =>
+      existsSync(requestLog)
+        ? readFileSync(requestLog, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as { url: string; authorization: string })
+        : [];
+
+    async function run(args: string[], token: string | null = ADMIN) {
+      const { SPLITMIND_ADMIN_TOKEN: _outer, SPLITMIND_TEST_INTERACTIVE: _interactive, NODE_OPTIONS: _options, ...rest } = process.env;
+      const env = { ...rest, ...(token === null ? {} : { SPLITMIND_ADMIN_TOKEN: token }), REQUEST_LOG: requestLog, NODE_OPTIONS: `--import=${recorder}` };
+      const child = spawn(process.execPath, [checkoutScript, ...args], { env, cwd: dir });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk));
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      const status = await new Promise<number | null>((done) => child.on("close", done));
+      return { status, stdout, stderr };
+    }
+
+    it("a saved http://example.com: exit 2 with the saved-origin message, and no request", async () => {
+      save("http://example.com");
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(`verify: the saved origin http://example.com: ${HTTP_ONLY_LOOPBACK}`);
+      expect(result.stdout).not.toContain("Verifying");
+      expect(recorded()).toEqual([]);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    });
+
+    it("a saved http://localhost:8787 (not a loopback IP): the same refusal", async () => {
+      save("http://localhost:8787");
+
+      const result = await run([]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(`verify: the saved origin http://localhost:8787: ${HTTP_ONLY_LOOPBACK}`);
+      expect(recorded()).toEqual([]);
+    });
+
+    it("a saved origin with userinfo: exit 2, named by its canonical form, and no request", async () => {
+      save("https://a@b.example");
+
+      const result = await run([]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(`verify: the saved origin https://a@b.example: ${CANONICAL}`);
+      expect(recorded()).toEqual([]);
+    });
+
+    it("a saved origin that differs from canonical only by case or the default port is refused too", async () => {
+      for (const origin of ["https://B.example", "https://b.example:443"]) {
+        save(origin);
+
+        const result = await run([]);
+
+        expect(result.status, origin).toBe(2);
+        expect(result.stderr, origin).toContain(`verify: the saved origin ${origin}: ${CANONICAL}`);
+      }
+      expect(recorded()).toEqual([]);
+    });
+
+    it("the refusal comes before asking for a token: with no token set it is still the origin message", async () => {
+      save("http://example.com");
+
+      const result = await run([], null);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: the saved origin http://example.com");
+      expect(result.stderr).not.toContain("set SPLITMIND_ADMIN_TOKEN");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("no origin at all keeps the existing 'deploy first' message", async () => {
+      save(undefined);
+
+      const result = await run([]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("--origin with a problem is named as the flag, not as the saved origin, even when the saved one is fine", async () => {
+      save("https://saved.example");
+
+      const result = await run(["--origin", "https://B.example"]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(`verify: --origin https://B.example: ${CANONICAL}`);
+      expect(result.stderr).not.toContain("the saved origin");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("a good --origin is not blocked by a bad saved one (the saved one is not what is being used)", async () => {
+      save("http://example.com");
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin, "--trust-origin"]);
+
+      // The recorder answers 500 to everything, so the run fails its checks (exit 1) instead of refusing the origin (exit 2).
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).not.toContain("the saved origin");
+      expect(result.stdout).toContain(`Verifying ${origin}`);
+      expect(recorded().length).toBeGreaterThan(0);
+    });
+
+    it("a saved origin with one trailing slash is still the same origin (control: no refusal)", async () => {
+      save("https://saved.example/");
+
+      const result = await run([]);
+
+      expect(result.stderr).not.toContain("the saved origin");
+      expect(result.status).not.toBe(2);
+      expect(recorded().length).toBeGreaterThan(0);
+    });
+  });
+
+  describe("the usage comment and the single predicate", () => {
+    const text = readFileSync(join(repoRoot, "scripts/verify-deployment.ts"), "utf8");
+    const header = text.split("\nimport ")[0]!;
+
+    it("the usage comment says plain http is for the loopback IPs only, and does not offer localhost", () => {
+      const flat = header.replace(/\s*\n\/\/\s*/g, " ");
+
+      expect(flat).toMatch(/http/i);
+      expect(flat).toContain("127.0.0.1");
+      expect(flat).toContain("[::1]");
+      expect(flat).not.toContain("localhost");
+      for (const line of header.split("\n")) expect(line.length, line).toBeLessThanOrEqual(120);
+    });
+
+    it("verify-deployment.ts still imports only ./deploy.ts and node builtins", () => {
+      const specifiers = [...text.matchAll(/^import[^;]*?from "([^"]+)";/gm)].map((match) => match[1]!);
+
+      expect(specifiers.length).toBeGreaterThan(0);
+      for (const specifier of specifiers) expect(specifier === "./deploy.ts" || specifier.startsWith("node:"), specifier).toBe(true);
+      expect(specifiers).toContain("./deploy.ts");
+    });
+
+    it("it takes the origin predicate from deploy.ts and carries no origin regex of its own", () => {
+      expect(text).toMatch(/import\s*\{[^}]*\boriginProblem\b[^}]*\}\s*from "\.\/deploy\.ts"/);
+      expect(text).not.toMatch(/\^https\??:/);
     });
   });
 });
