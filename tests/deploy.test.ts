@@ -6258,3 +6258,169 @@ describe("origin follow-ups (#219)", { timeout: 30_000 }, () => {
     });
   });
 });
+
+// #221 item 5: the end-of-run verify retries once, but only when every failure in run 1 is one that a secret that has not
+// propagated yet can cause (verify marks those checks `authFailure`). Anything else (a CSP, a static page, OAuth discovery,
+// anonymous /mcp, a policy refusal) is a real failure that a second run cannot fix, so run 1 stands: no 15 s wait and no
+// second send of the admin token. FAKE_VERIFY_FAIL=no-csp is the non-auth failure; FAKE_FLAKY_AUTH is the auth-class one.
+describe("verify retries only on auth-class failures (#221 item 5)", { timeout: 60_000 }, () => {
+  const FAST = { SPLITMIND_VERIFY_RETRY_MS: "0" };
+  const NO_CSP = { FAKE_VERIFY_FAIL: "no-csp" };
+  const CSP_FAIL_LINE = /^FAIL {2}the setup page has a strict Content-Security-Policy {2}\(no Content-Security-Policy header\)$/m;
+  const FIRST_RUN_SUMMARY = /^\d+ of \d+ checks failed on the first run\.$/m;
+
+  let stub: string;
+  let verifyLog: string;
+  beforeEach(() => {
+    stub = join(dir, "worker-stub.mjs");
+    verifyLog = join(dir, "verify-requests.ndjson");
+    writeFileSync(stub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}, ...args: string[]) {
+    return deployWith({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
+  }
+
+  const requests = () => readVerifyLog(verifyLog);
+  const tokenPosts = () => requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens").length;
+  const count = (text: string, needle: string) => text.split(needle).length - 1;
+  const matches = (text: string, pattern: RegExp) => text.match(new RegExp(pattern.source, "gm")) ?? [];
+  const storedAdminToken = () => readAccount().secretValues.OOMOL_CONNECT_ADMIN_TOKEN!.replace(/\n$/, "");
+
+  /** Run 1 stands: no retry was announced or run, one admin-token request to create the temporary token, run 1's summary is final. */
+  function expectNoRetry(result: ReturnType<typeof run>, failed: number, deletes = 1): void {
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    // Secrets were put this run, so today's retry conditions hold; only the kind of failure keeps it from retrying.
+    expect(readAccount().calls.some((call) => call.startsWith("secret put")), "secrets were put this run").toBe(true);
+    expect(result.stdout).not.toContain("retrying once");
+    expect(result.stdout).not.toMatch(RETRY_LINE);
+    expect(result.stdout).not.toContain("==> Verify (second run)");
+    expect(result.stdout).not.toMatch(FIRST_RUN_SUMMARY);
+    expect(tokenPosts(), "exactly one POST /api/runtime-tokens").toBe(1);
+    expect(requests().filter((request) => request.method === "DELETE"), "temporary tokens deleted (none exists when the create failed)").toHaveLength(deletes);
+    // Run 1's own summary is the final summary, and its lines are printed once.
+    expect(matches(result.stdout, /^\d+ of \d+ checks failed\.$/)).toHaveLength(1);
+    expect(result.stdout).toMatch(new RegExp(`^${failed} of \\d+ checks failed\\.$`, "m"));
+    expect(matches(result.stdout, /^FAIL {2}/)).toHaveLength(failed);
+    expect(count(result.stdout, "==> Verify\n")).toBe(1);
+    expect(result.stderr).toContain(`deploy: deployed, but ${failed} verify check(s) failed; see above. Re-run npm run verify after fixing.`);
+    expect(result.stdout).not.toContain("==> Deployed. Open");
+    // The admin token is shown once (the generation block) and never in the error output.
+    const token = storedAdminToken();
+    expect(count(result.stdout, token)).toBe(1);
+    expect(result.stderr).not.toContain(token);
+  }
+
+  describe("A1: run 1 fails only a check that new secrets cannot cause", () => {
+    it("the setup page has no CSP, secrets put this run: not retried, one token POST, run 1's summary is final", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...NO_CSP });
+
+      expectNoRetry(result, 1);
+      expect(result.stdout).toMatch(CSP_FAIL_LINE);
+      expect(result.stdout).toMatch(/^1 of \d+ checks failed\.$/m);
+      // Every other check passed and the whole run is printed once: total lines = the summary's total.
+      const total = Number(result.stdout.match(/^1 of (\d+) checks failed\.$/m)![1]);
+      expect(total).toBeGreaterThanOrEqual(20);
+      expect(matches(result.stdout, /^(PASS|FAIL) {2}/)).toHaveLength(total);
+    });
+
+    it("the real wait is not paid: with an 8 s retry wait the deploy still finishes in under 6 s", () => {
+      const started = Date.now();
+
+      const result = run({ ...INTERACTIVE, SPLITMIND_VERIFY_RETRY_MS: "8000", ...NO_CSP });
+
+      const elapsed = Date.now() - started;
+      expectNoRetry(result, 1);
+      // A retry would add the 8000 ms wait to a deploy that takes about 2.5 s with the fake wrangler.
+      expect(elapsed, `deploy took ${elapsed} ms`).toBeLessThan(6000);
+    });
+  });
+
+  describe("A2: run 1 fails an auth-class check and a non-auth check", () => {
+    it("a 401 on GET /v1/providers plus a missing CSP: not retried, one token POST, both FAIL lines, '2 of N checks failed.'", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1), ...NO_CSP });
+
+      expectNoRetry(result, 2);
+      expect(result.stdout).toMatch(CSP_FAIL_LINE);
+      expect(result.stdout).toMatch(/^FAIL {2}only .* are offered {2}\(401 unauthorized\)$/m);
+      expect(result.stdout).toMatch(/^2 of \d+ checks failed\.$/m);
+      // Run 1's one providers request is the only one: no second run asked again.
+      expect(requests().filter((request) => request.method === "GET" && request.path === "/v1/providers")).toHaveLength(1);
+    });
+
+    it("the admin create answering 401 plus a missing CSP: not retried either", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_FLAKY_AUTH: "POST /api/runtime-tokens:1", ...NO_CSP });
+
+      expectNoRetry(result, 2, 0);
+      expect(result.stdout).toMatch(CSP_FAIL_LINE);
+      expect(result.stdout).toMatch(/^FAIL {2}create a temporary runtime token \(admin token accepted\) {2}\(401 unauthorized; is this the admin token, not the encryption key\?\)$/m);
+    });
+  });
+
+  describe("A3 (control): run 1 fails only auth-class checks, so it still retries", () => {
+    it("a 401 on GET /v1/providers once: one retry, second run passes, exit 0", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1) });
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(matches(result.stdout, RETRY_LINE)).toHaveLength(1);
+      expect(result.stdout).toMatch(FIRST_RUN_SUMMARY);
+      expect(result.stdout).toContain("==> Verify (second run)");
+      expect(result.stdout).toMatch(/^All \d+ checks passed\.$/m);
+      expect(tokenPosts()).toBe(2);
+    });
+
+    it("the admin create answering 401 once: one retry, second run passes, exit 0", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_FLAKY_AUTH: "POST /api/runtime-tokens:1" });
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(matches(result.stdout, RETRY_LINE)).toHaveLength(1);
+      expect(result.stdout).toMatch(/^FAIL {2}create a temporary runtime token/m);
+      expect(result.stdout).toMatch(/^All \d+ checks passed\.$/m);
+      expect(tokenPosts()).toBe(2);
+    });
+
+    it("several auth-class failures at once (the admin's connection list refused once): every one is auth-class, one retry, exit 0", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_FLAKY_AUTH: "GET /api/connections:1" });
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      const failedFirst = Number(result.stdout.match(RETRY_LINE)?.[1]);
+      expect(failedFirst, "run 1 failed the connection checks of more than one service").toBeGreaterThanOrEqual(2);
+      expect(matches(result.stdout, RETRY_LINE)).toHaveLength(1);
+      expect(tokenPosts()).toBe(2);
+    });
+
+    it("auth-class failures that persist: retried once only, run 2's failures are final, exit 1", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(99) });
+
+      expect(result.status).toBe(1);
+      expect(matches(result.stdout, RETRY_LINE)).toHaveLength(1);
+      expect(tokenPosts()).toBe(2);
+      expect(result.stderr).toMatch(/deploy: deployed, but 1 verify check\(s\) failed; see above\./);
+    });
+  });
+
+  describe("limits unchanged", () => {
+    it("nothing put this run and a non-auth failure: still one run (control)", () => {
+      setAccount({
+        ...readAccount(),
+        secrets: ["OOMOL_CONNECT_ADMIN_TOKEN", "OOMOL_CONNECT_ENCRYPTION_KEY"],
+        secretValues: { OOMOL_CONNECT_ADMIN_TOKEN: adminToken, OOMOL_CONNECT_ENCRYPTION_KEY: encryptionKey },
+      });
+
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, ...FAST, ...NO_CSP });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).not.toContain("retrying once");
+      expect(tokenPosts()).toBe(1);
+      expect(result.stdout + result.stderr).not.toContain(adminToken);
+    });
+
+    it("an auth-class failure plus a failed temporary-token delete: still not retried (control)", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1), FAKE_DELETE_FAILS: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).not.toContain("retrying once");
+      expect(tokenPosts()).toBe(1);
+    });
+  });
+});

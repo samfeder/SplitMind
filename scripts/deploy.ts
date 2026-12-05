@@ -1033,7 +1033,9 @@ async function main(): Promise<number> {
     const firstFailures = checks.filter((item) => !item.ok).length;
     // A failed delete leaves a temporary runtime token behind; a second run would leave another, so it is not retried.
     const leftToken = checks.some((item) => !item.ok && item.name === "temporary runtime token deleted");
-    if (firstFailures > 0 && putSecretsThisRun && !leftToken) {
+    // Only a refusal of a just-set secret can clear once the secrets propagate; any other failure would fail again.
+    const onlyAuthFailures = checks.every((item) => item.ok || item.authFailure);
+    if (firstFailures > 0 && putSecretsThisRun && !leftToken && onlyAuthFailures) {
       // Secrets set a moment ago may still be propagating: show this run, wait, and verify once more.
       printChecks(checks);
       console.log(`${firstFailures} of ${checks.length} checks failed on the first run.`);
