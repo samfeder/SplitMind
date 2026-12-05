@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { resolve } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanPastedSecret, verify as verifyDeployment } from "../scripts/verify-deployment.ts";
 
 // Runs the real scripts/verify-deployment.ts against a stand-in Worker: a local HTTP server that answers like
@@ -737,5 +739,413 @@ describe("npm run verify (main) applies the same origin and token rules (#208)",
     expect(result.stdout + result.stderr).not.toContain(right);
     expect(deletedTokens).toEqual([]);
     expect(toolCalls).toEqual([]);
+  });
+});
+
+// #204: `npm run verify --origin X` sends the admin token to X. When deploy saved a different origin, that is either a
+// typo or a deliberate choice, so it asks (interactive) or refuses (not interactive) unless --trust-origin is given. The
+// script runs from a throwaway checkout so each test controls splitmind.local.json.
+describe("npm run verify asks before sending the admin token to an origin deploy did not save (#204)", () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  const SAVED = "https://saved.example";
+  const OTHER = "https://other.example";
+  const REFUSAL = (given: string, saved: string) =>
+    `verify: --origin ${given} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
+  const QUESTION = (given: string, saved: string) =>
+    `Send the admin token to ${given}? It is not the origin saved by deploy (${saved}). [y/N] `;
+
+  let dir: string;
+  let checkoutScript: string;
+  let requestLog: string;
+  let recorder: string;
+  let counting: Server | undefined;
+  let countedRequests: { path: string; authorization: string | undefined }[];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "splitmind-verify-"));
+    mkdirSync(join(dir, "scripts"));
+    for (const file of ["scripts/verify-deployment.ts", "scripts/deploy.ts", "wrangler.template.jsonc"]) copyFileSync(join(repoRoot, file), join(dir, file));
+    checkoutScript = join(dir, "scripts/verify-deployment.ts");
+    requestLog = join(dir, "requests.ndjson");
+    // Replaces fetch with a recorder that answers 500 to everything, so no run can reach a real host.
+    recorder = join(dir, "recorder.mjs");
+    writeFileSync(
+      recorder,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "globalThis.fetch = async (input, init = {}) => {",
+        "  const url = new URL(String(input));",
+        '  const authorization = new Headers(init.headers || {}).get("authorization") || "";',
+        "  appendFileSync(process.env.REQUEST_LOG, JSON.stringify({ host: url.host, path: url.pathname, authorization }) + String.fromCharCode(10));",
+        '  return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });',
+        "};",
+        "",
+      ].join("\n"),
+    );
+    countedRequests = [];
+  });
+
+  afterEach(async () => {
+    if (counting) await new Promise((done) => counting!.close(done));
+    counting = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function save(origin: string | undefined): void {
+    writeFileSync(join(dir, "splitmind.local.json"), JSON.stringify(origin === undefined ? { workerName: "splitmind" } : { workerName: "splitmind", origin }));
+  }
+
+  function recorded(): { host: string; path: string; authorization: string }[] {
+    return existsSync(requestLog)
+      ? readFileSync(requestLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { host: string; path: string; authorization: string })
+      : [];
+  }
+
+  /** A server that records every request and answers 500: a refused run must never reach it. */
+  async function startCounting(): Promise<string> {
+    counting = createServer((request, response) => {
+      countedRequests.push({ path: request.url ?? "", authorization: request.headers.authorization });
+      send(response, 500, {});
+    });
+    await new Promise<void>((done) => counting!.listen(0, "127.0.0.1", done));
+    return `http://127.0.0.1:${(counting.address() as AddressInfo).port}`;
+  }
+
+  function childEnv(token: string | undefined, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+    const { SPLITMIND_ADMIN_TOKEN: _outer, SPLITMIND_TEST_INTERACTIVE: _interactive, NODE_OPTIONS: _options, ...rest } = process.env;
+    return { ...rest, ...(token === undefined ? {} : { SPLITMIND_ADMIN_TOKEN: token }), REQUEST_LOG: requestLog, ...extra };
+  }
+
+  /** Not interactive: stdin and stdout are pipes. */
+  async function run(args: string[], token: string | undefined = ADMIN, extra: NodeJS.ProcessEnv = {}) {
+    const child = spawn(process.execPath, [checkoutScript, ...args], { env: childEnv(token, extra), cwd: dir });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    const status = await new Promise<number | null>((done) => child.on("close", done));
+    return { status, stdout, stderr };
+  }
+
+  const withRecorder = () => ({ NODE_OPTIONS: `--import=${recorder}` });
+
+  describe("A4: a different --origin, not interactive", () => {
+    it("exits 2 with the pinned message and makes no request at all", async () => {
+      save(SAVED);
+
+      const result = await run(["--origin", OTHER], ADMIN, withRecorder());
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(REFUSAL(OTHER, SAVED));
+      expect(result.stdout).not.toContain("Verifying");
+      expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
+      expect(recorded()).toEqual([]);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    });
+
+    it("refuses before asking for a token: with no token set, the message is the origin one, not the token one", async () => {
+      save(SAVED);
+
+      const result = await run(["--origin", OTHER], undefined, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(REFUSAL(OTHER, SAVED));
+      expect(result.stderr).not.toContain("set SPLITMIND_ADMIN_TOKEN");
+      expect(result.stdout + result.stderr).not.toContain("Admin token (input hidden)");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("a loopback origin that is not the saved one is refused too, and the server sees nothing", async () => {
+      save(SAVED);
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(REFUSAL(origin, SAVED));
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("a saved origin that differs only by its trailing slash is the same origin, not a mismatch (control)", async () => {
+      const origin = await startCounting();
+      save(`${origin}/`);
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.stderr).not.toContain("is not the origin saved by deploy");
+      expect(result.status).not.toBe(2);
+      expect(countedRequests.length).toBeGreaterThan(0);
+    });
+
+    it("the refusal names the saved origin as it is in the file, trailing slash stripped", async () => {
+      save(`${SAVED}/`);
+
+      const result = await run(["--origin", OTHER], ADMIN, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(`verify: --origin ${OTHER} is not the origin saved by deploy (${SAVED}); pass --trust-origin`);
+      expect(recorded()).toEqual([]);
+    });
+  });
+
+  describe("A5: --trust-origin skips the question", () => {
+    it("with a mismatch it proceeds: the token goes to the given origin and the run ends 0 on a healthy Worker", async () => {
+      save(SAVED);
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin, "--trust-origin"]);
+
+      expect(result.stderr).not.toContain("is not the origin saved by deploy");
+      expect(result.stdout).toContain(`Verifying ${origin}`);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.status, result.stderr).toBe(0);
+      expect(deletedTokens).toEqual(["token-1"]);
+    });
+
+    it("with a mismatch and a Worker that fails verify's own checks, it gets as far as the existing failure path: exit 1, not 2", async () => {
+      save(SAVED);
+
+      const result = await run(["--origin", OTHER, "--trust-origin"], ADMIN, withRecorder());
+
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).not.toContain("is not the origin saved by deploy");
+      expect(recorded().length).toBeGreaterThan(0);
+      expect(recorded().every((request) => request.host === "other.example")).toBe(true);
+      expect(recorded().some((request) => request.authorization === `Bearer ${ADMIN}`)).toBe(true);
+    });
+
+    it("is accepted when the origins are equal (it changes nothing there)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin);
+
+      const result = await run(["--origin", origin, "--trust-origin"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+    });
+
+    it("is accepted when nothing is saved", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin, "--trust-origin"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+    });
+
+    it("still refuses a non-https origin: the flag trusts a different origin, not an unsafe one", async () => {
+      save(SAVED);
+
+      const result = await run(["--origin", "http://other.example", "--trust-origin"], ADMIN, withRecorder());
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: pass --origin https://<host> (no path)");
+      expect(recorded()).toEqual([]);
+    });
+  });
+
+  describe("A6 (control): nothing to ask about", () => {
+    it("no saved origin: --origin is used as before", async () => {
+      save(undefined);
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stderr).not.toContain("saved by deploy");
+    });
+
+    it("no splitmind.local.json at all: --origin is used as before", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stderr).not.toContain("saved by deploy");
+    });
+
+    it("equal origins: runs without a question", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin);
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stdout + result.stderr).not.toContain("[y/N]");
+    });
+
+    it("equal origins that differ only by a trailing slash on the saved one: runs without a question", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(`${origin}/`);
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stdout + result.stderr).not.toContain("[y/N]");
+    });
+
+    it("no --origin: the saved origin is used, with no question", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin);
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain(`Verifying ${origin}`);
+      expect(result.stdout + result.stderr).not.toContain("[y/N]");
+    });
+  });
+
+  describe("interactive: stdin and stdout are a terminal", () => {
+    // Python's pty gives the script a real terminal; node's spawn cannot. It types ANSWER when the question appears and
+    // prints everything the terminal showed. Skipped when no python3 or pty is available.
+    const driver = () => {
+      const file = join(dir, "pty-driver.py");
+      writeFileSync(
+        file,
+        [
+          "import os, pty, select, signal, sys, time",
+          "answer = sys.argv[1].encode().decode('unicode_escape').encode()",
+          "pid, fd = pty.fork()",
+          "if pid == 0:",
+          "    os.execv(sys.argv[2], sys.argv[2:])",
+          "buf = b''",
+          "sent = False",
+          "deadline = time.time() + 40",
+          "while time.time() < deadline:",
+          "    ready, _, _ = select.select([fd], [], [], 0.2)",
+          "    if not ready:",
+          "        continue",
+          "    try:",
+          "        data = os.read(fd, 4096)",
+          "    except OSError:",
+          "        break",
+          "    if not data:",
+          "        break",
+          "    buf += data",
+          "    if not sent and b'[y/N]' in buf:",
+          "        sent = True",
+          "        os.write(fd, answer)",
+          "else:",
+          "    os.kill(pid, signal.SIGKILL)",
+          "_, status = os.waitpid(pid, 0)",
+          "sys.stdout.buffer.write(buf)",
+          "sys.exit(os.waitstatus_to_exitcode(status))",
+          "",
+        ].join("\n"),
+      );
+      return file;
+    };
+
+    async function runTty(answer: string, args: string[], token: string | undefined = ADMIN) {
+      const child = spawn("python3", ["-I", driver(), answer, process.execPath, checkoutScript, ...args], { env: childEnv(token), cwd: dir });
+      let transcript = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (transcript += chunk));
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      const status = await new Promise<number | null>((done) => child.on("close", done));
+      return { status, transcript: transcript.replace(/\r/g, ""), stderr };
+    }
+
+    it("asks the pinned question, naming the given and the saved origin", async () => {
+      save(SAVED);
+      const origin = await startCounting();
+
+      const result = await runTty("n\r", ["--origin", origin]);
+
+      expect(result.transcript).toContain(QUESTION(origin, SAVED));
+      expect(countedRequests).toEqual([]);
+    });
+
+    for (const answer of ["y", "Y", "yes", "YES", "Yes"]) {
+      it(`${answer} continues: the run goes ahead against the given origin`, async () => {
+        save(SAVED);
+        const origin = await startWorker({ proxyOpen: false });
+
+        const result = await runTty(`${answer}\r`, ["--origin", origin]);
+
+        expect(result.transcript).toContain(QUESTION(origin, SAVED));
+        expect(result.transcript).toContain(`Verifying ${origin}`);
+        expect(result.transcript).toContain("All 28 checks passed.");
+        expect(result.status).toBe(0);
+        expect(deletedTokens).toEqual(["token-1"]);
+      });
+    }
+
+    for (const answer of ["n", "N", "no", "NO", "", "maybe", "yep", "ye", "y es", "yess", "sure"]) {
+      it(`${JSON.stringify(answer)} does not continue: nothing is sent and the run does not verify`, async () => {
+        save(SAVED);
+        const origin = await startCounting();
+
+        const result = await runTty(`${answer}\r`, ["--origin", origin]);
+
+        expect(result.transcript).toContain(QUESTION(origin, SAVED));
+        expect(countedRequests).toEqual([]);
+        expect(result.transcript).not.toContain("Verifying");
+        expect(result.transcript).not.toMatch(/^(PASS|FAIL) {2}/m);
+        expect(result.transcript).not.toContain(ADMIN);
+      });
+    }
+
+    it("the question comes before the token prompt: declining never asks for a token", async () => {
+      save(SAVED);
+      const origin = await startCounting();
+
+      const result = await runTty("n\r", ["--origin", origin], undefined);
+
+      expect(result.transcript).toContain(QUESTION(origin, SAVED));
+      expect(result.transcript).not.toContain("Admin token (input hidden)");
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("--trust-origin: no question, the run goes ahead", async () => {
+      save(SAVED);
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await runTty("n\r", ["--origin", origin, "--trust-origin"]);
+
+      expect(result.transcript).not.toContain("[y/N]");
+      expect(result.transcript).toContain("All 28 checks passed.");
+      expect(result.status).toBe(0);
+    });
+
+    it("equal origins: no question", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      save(origin);
+
+      const result = await runTty("n\r", ["--origin", origin]);
+
+      expect(result.transcript).not.toContain("[y/N]");
+      expect(result.transcript).toContain("All 28 checks passed.");
+    });
+
+    it("no saved origin: no question", async () => {
+      save(undefined);
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await runTty("n\r", ["--origin", origin]);
+
+      expect(result.transcript).not.toContain("[y/N]");
+      expect(result.transcript).toContain("All 28 checks passed.");
+    });
+  });
+
+  describe("A7: docs", () => {
+    it("the usage comment at the top of verify-deployment.ts lists --trust-origin, within 120 columns", () => {
+      const header = readFileSync(join(repoRoot, "scripts/verify-deployment.ts"), "utf8").split("\nimport ")[0]!;
+
+      expect(header).toContain("--trust-origin");
+      for (const line of header.split("\n")) expect(line.length, line).toBeLessThanOrEqual(120);
+    });
+
+    it("docs/guardrails.md, where the verify flags are listed, mentions --trust-origin", () => {
+      expect(readFileSync(join(repoRoot, "docs/guardrails.md"), "utf8")).toContain("--trust-origin");
+    });
   });
 });
