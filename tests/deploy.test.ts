@@ -11,6 +11,7 @@ import {
   secretProblem,
   staleDependencies,
   staleDependenciesMessage,
+  verifyRetryMs,
 } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
@@ -273,6 +274,10 @@ function runDeploy(env: NodeJS.ProcessEnv, args: string[]) {
     SPLITMIND_ENCRYPTION_KEY: _key,
     SPLITMIND_TEST_INTERACTIVE: _interactive,
     WRANGLER_LOG_SANITIZE: _sanitize,
+    // #205: a developer's own SSH session must not add the login hint to, or the retry wait to, other tests' runs.
+    SSH_CONNECTION: _sshConnection,
+    SSH_TTY: _sshTty,
+    SPLITMIND_VERIFY_RETRY_MS: _retryMs,
     ...outer
   } = process.env;
   return spawnSync(process.execPath, [join(checkout, "scripts/deploy.ts"), ...args], {
@@ -1840,11 +1845,15 @@ const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
 // Env: FAKE_VERIFY_LOG=<file> appends one JSON line per request ({ method, host, path, auth }, auth being the sha256 of the
 // Authorization header or "" when there is none, so the log never holds a token); FAKE_VERIFY_FAIL=no-csp drops the
 // setup page's Content-Security-Policy, which fails exactly one verify check; FAKE_HEALTH_DOWN=1 answers /health 503;
-// FAKE_VERIFY_THROW=1 makes any request with an Authorization header throw, with that header in the message.
+// FAKE_VERIFY_THROW=1 makes any request with an Authorization header throw, with that header in the message;
+// FAKE_FLAKY_AUTH="<METHOD> <path>:<n>" answers the first n requests to that endpoint 401 unauthorized, as a secret that has
+// not propagated yet would, and then answers normally (the counter lives in the deploy process, so it spans both verify runs).
+// Every logged line also carries ts (Date.now()).
 const FAKE_WORKER_STUB = `import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 const OFFERED = ["cloudflare_dns", "cloudflare_worker", "gmail", "mail_watch", "netlify", "notion", "slack"];
 const RUNTIME = "fake-runtime-token";
+let flakySeen = 0;
 const reply = (status, body, headers = {}) =>
   new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 globalThis.fetch = async (input, init = {}) => {
@@ -1854,11 +1863,17 @@ globalThis.fetch = async (input, init = {}) => {
   const body = init.body === undefined ? "" : String(init.body);
   if (process.env.FAKE_VERIFY_LOG) {
     const hashed = auth ? createHash("sha256").update(auth).digest("hex") : "";
-    appendFileSync(process.env.FAKE_VERIFY_LOG, JSON.stringify({ method, host: url.host, path: url.pathname, auth: hashed }) + "\\n");
+    appendFileSync(process.env.FAKE_VERIFY_LOG, JSON.stringify({ method, host: url.host, path: url.pathname, auth: hashed, ts: Date.now() }) + "\\n");
   }
   // FAKE_VERIFY_THROW=1: a request that carries a credential fails the way fetch does, with the header in the message.
   if (process.env.FAKE_VERIFY_THROW === "1" && auth) throw new TypeError("fetch failed while sending " + auth);
   const key = method + " " + url.pathname;
+  if (process.env.FAKE_FLAKY_AUTH) {
+    const cut = process.env.FAKE_FLAKY_AUTH.lastIndexOf(":");
+    if (key === process.env.FAKE_FLAKY_AUTH.slice(0, cut) && flakySeen++ < Number(process.env.FAKE_FLAKY_AUTH.slice(cut + 1))) {
+      return reply(401, { errorCode: "unauthorized" });
+    }
+  }
   if (key === "GET /health") {
     return process.env.FAKE_HEALTH_DOWN === "1" ? reply(503, "unavailable") : reply(200, '{"ok":true}\\n');
   }
@@ -4119,6 +4134,373 @@ describe("spawn-error hardening (#210)", { timeout: 30_000 }, () => {
 
       expect(source.includes("wrangler never started"), "comment still says 'wrangler never started'").toBe(false);
       expect(source.includes("could not be found or run"), "comment should say 'could not be found or run'").toBe(true);
+    });
+  });
+});
+
+describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
+  const HINT = [
+    "    This looks like an SSH session: wrangler login's browser callback goes to localhost on this machine. If the",
+    "    browser cannot reach it, press Ctrl-C and either set CLOUDFLARE_API_TOKEN or reconnect with",
+    "    ssh -L 8976:localhost:8976 and re-run.",
+  ].join("\n");
+  const SSH = { SSH_CONNECTION: "203.0.113.5 50000 192.0.2.7 22" };
+  const RETRY_LINE = /^ {4}(\d+) check\(s\) failed right after setting secrets; retrying once in \S+s in case they are still propagating$/m;
+  const FAILED_MESSAGE = /deploy: deployed, but \d+ verify check\(s\) failed; see above\. Re-run npm run verify after fixing\./;
+  // One authenticated check (the runtime token's provider list) fails; each verify run makes exactly one such request.
+  const PROVIDERS = "GET /v1/providers";
+  const flaky = (times: number) => ({ FAKE_FLAKY_AUTH: `${PROVIDERS}:${times}` });
+  const FAST = { SPLITMIND_VERIFY_RETRY_MS: "0" };
+
+  const count = (text: string, needle: string) => text.split(needle).length - 1;
+  let stub: string;
+  let verifyLog: string;
+  beforeEach(() => {
+    stub = join(dir, "worker-stub.mjs");
+    verifyLog = join(dir, "verify-requests.ndjson");
+    writeFileSync(stub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}, ...args: string[]) {
+    return deployWith({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
+  }
+
+  function requests(): { method: string; path: string; auth: string; ts: number }[] {
+    return existsSync(verifyLog)
+      ? readFileSync(verifyLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; path: string; auth: string; ts: number })
+      : [];
+  }
+
+  /** How many times verify ran: it creates one temporary runtime token per run. */
+  const verifyRuns = () => requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens").length;
+  const providerRequests = () => requests().filter((request) => request.method === "GET" && request.path === "/v1/providers");
+
+  function storedAdminToken(): string {
+    const value = readAccount().secretValues.OOMOL_CONNECT_ADMIN_TOKEN;
+    expect(value, "the admin token was put").toBeDefined();
+    return value!.replace(/\n$/, "");
+  }
+
+  function seedSecrets(): void {
+    setAccount({
+      ...readAccount(),
+      secrets: ["OOMOL_CONNECT_ADMIN_TOKEN", "OOMOL_CONNECT_ENCRYPTION_KEY"],
+      secretValues: { OOMOL_CONNECT_ADMIN_TOKEN: adminToken, OOMOL_CONNECT_ENCRYPTION_KEY: encryptionKey },
+    });
+  }
+
+  describe("A1: SSH_CONNECTION or SSH_TTY set, interactive, logged out", () => {
+    it("prints the hint before the login call, still runs wrangler login, and the deploy succeeds", () => {
+      const result = run({ ...INTERACTIVE, ...SSH, FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(HINT);
+      expect(count(result.stdout, HINT)).toBe(1);
+      expect(readAccount().calls.slice(0, 4)).toEqual(["whoami --json", "login", "whoami --json", "d1 list --json"]);
+      expect(readAccount().loggedIn).toBe(true);
+      // The hint is on screen before wrangler login (whose stand-in prints this line) gets going, and before any resource work.
+      expect(result.stdout.indexOf(HINT)).toBeLessThan(result.stdout.indexOf("Successfully logged in."));
+      expect(result.stdout.indexOf("==> Checking Cloudflare login")).toBeLessThan(result.stdout.indexOf(HINT));
+      expect(result.stdout.indexOf(HINT)).toBeLessThan(result.stdout.indexOf("==> Cloudflare resources"));
+    });
+
+    it("SSH_TTY alone is enough", () => {
+      const result = run({ ...INTERACTIVE, SSH_TTY: "/dev/pts/3", FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain(HINT);
+      expect(readAccount().calls).toContain("login");
+    });
+
+    it("the hint goes to stdout, not stderr", () => {
+      const result = run({ ...INTERACTIVE, ...SSH, FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("This looks like an SSH session");
+      expect(result.stderr).not.toContain("This looks like an SSH session");
+    });
+
+    it("a login that does not help still ends in `still not logged in`, after one login and the hint", () => {
+      const result = run({ ...INTERACTIVE, ...SSH, FAKE_LOGGED_OUT: "1", FAKE_LOGIN_FAILS: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).toContain(HINT);
+      expect(result.stderr).toContain("deploy: still not logged in to Cloudflare after wrangler login");
+      expect(readAccount().calls).toEqual(["whoami --json", "login", "whoami --json"]);
+    });
+  });
+
+  describe("A2 (control): no hint without the SSH variables, or on the paths that never log in", () => {
+    it("interactive, logged out, no SSH variables: login runs, no hint", () => {
+      const result = run({ ...INTERACTIVE, FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readAccount().calls.slice(0, 3)).toEqual(["whoami --json", "login", "whoami --json"]);
+      expect(result.stdout).not.toContain("SSH");
+      expect(result.stdout).not.toContain("ssh -L");
+    });
+
+    it("empty SSH_CONNECTION and SSH_TTY count as unset", () => {
+      const result = run({ ...INTERACTIVE, SSH_CONNECTION: "", SSH_TTY: "", FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readAccount().calls).toContain("login");
+      expect(result.stdout).not.toContain("SSH session");
+    });
+
+    it("already logged in over SSH: no login and no hint", () => {
+      const result = run({ ...INTERACTIVE, ...SSH });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readAccount().calls).not.toContain("login");
+      expect(result.stdout).not.toContain("SSH session");
+    });
+
+    it("not interactive over SSH: the same not-logged-in error, no login, no hint", () => {
+      const result = run({ ...SSH, FAKE_LOGGED_OUT: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        "deploy: not logged in to Cloudflare. Run (cd vendor/open-connector && npx wrangler login) in a terminal, or set CLOUDFLARE_API_TOKEN, then re-run.",
+      );
+      expect(readAccount().calls).toEqual(["whoami --json"]);
+      expect(result.stdout).not.toContain("SSH session");
+    });
+
+    it("a rejected CLOUDFLARE_API_TOKEN over SSH keeps its own error and prints no hint", () => {
+      const result = run({ ...INTERACTIVE, ...SSH, FAKE_LOGGED_OUT: "1", CLOUDFLARE_API_TOKEN: "not-a-real-token" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Cloudflare rejected CLOUDFLARE_API_TOKEN");
+      expect(readAccount().calls).toEqual(["whoami --json"]);
+      expect(result.stdout).not.toContain("SSH session");
+    });
+  });
+
+  describe("A3: the first verify fails right after secrets were put", () => {
+    it("prints the retry line, verifies again, and exits 0; the token is shown exactly once", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      const match = result.stdout.match(RETRY_LINE);
+      expect(match, `the retry line in:\n${result.stdout}`).not.toBeNull();
+      expect(Number(match![1])).toBeGreaterThanOrEqual(1);
+      expect(verifyRuns()).toBe(2);
+      expect(providerRequests()).toHaveLength(2);
+
+      // The second run decides: everything after the retry line passes, and its summary is the last word.
+      const after = result.stdout.slice(result.stdout.indexOf(match![0]) + match![0].length);
+      const summary = after.match(/^All (\d+) checks passed\.$/m);
+      expect(summary, "the second run's summary").not.toBeNull();
+      expect(after).not.toMatch(/^FAIL {2}/m);
+      expect(after.match(/^PASS {2}.+ {2}\(.*\)$/gm)).toHaveLength(Number(summary![1]));
+      expect(Number(summary![1])).toBeGreaterThanOrEqual(20);
+      expect(after).not.toMatch(/checks failed\./);
+      expect(result.stderr).not.toMatch(FAILED_MESSAGE);
+      expect(result.stdout).toContain("==> Deployed. Open https://splitmind.fake-subdomain.workers.dev");
+
+      const token = storedAdminToken();
+      expect(count(result.stdout, token)).toBe(1);
+      expect(count(result.stderr, token)).toBe(0);
+      expect(result.stdout.indexOf(token)).toBeLessThan(result.stdout.indexOf(match![0]));
+    });
+
+    it("both verify runs authenticate with this run's token, and each cleans up its temporary runtime token", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      const token = storedAdminToken();
+      const expected = createHash("sha256").update(`Bearer ${token}`).digest("hex");
+      const created = requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      expect(created.map((request) => request.auth)).toEqual([expected, expected]);
+      expect(requests().filter((request) => request.method === "DELETE")).toHaveLength(2);
+    });
+
+    it("waits SPLITMIND_VERIFY_RETRY_MS between the runs (with the fake wrangler)", () => {
+      const result = run({ ...INTERACTIVE, SPLITMIND_VERIFY_RETRY_MS: "1500", ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      const all = requests();
+      const runStarts = all.filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      expect(runStarts).toHaveLength(2);
+      // The last request of the first run is the DELETE that precedes the second run's token creation; the gap is the wait.
+      const beforeSecond = all.filter((request) => request.ts < runStarts[1]!.ts).at(-1)!;
+      expect(runStarts[1]!.ts - beforeSecond.ts).toBeGreaterThanOrEqual(1400);
+    });
+
+    it("a retry wait of 0 does not slow the run down (no hidden default wait)", () => {
+      const started = Date.now();
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(Date.now() - started).toBeLessThan(14_000);
+      const all = requests();
+      const runStarts = all.filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
+      const beforeSecond = all.filter((request) => request.ts < runStarts[1]!.ts).at(-1)!;
+      expect(runStarts[1]!.ts - beforeSecond.ts).toBeLessThan(1000);
+    });
+
+    it("one secret put this run is enough: the admin token already set and in the env, the encryption key generated", () => {
+      setAccount({
+        ...readAccount(),
+        secrets: ["OOMOL_CONNECT_ADMIN_TOKEN"],
+        secretValues: { OOMOL_CONNECT_ADMIN_TOKEN: adminToken },
+      });
+
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1), SPLITMIND_ADMIN_TOKEN: adminToken });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(readAccount().calls.filter((call) => call.startsWith("secret put"))).toEqual([`secret put ${KEY} --config wrangler.local.jsonc`]);
+      expect(result.stdout).toMatch(RETRY_LINE);
+      expect(verifyRuns()).toBe(2);
+      expect(result.stdout).toMatch(/^All \d+ checks passed\.$/m);
+      expect(result.stdout + result.stderr).not.toContain(adminToken);
+    });
+
+    it("secrets put from the environment (not generated) also count as put this run", () => {
+      const result = run({
+        SPLITMIND_ADMIN_TOKEN: adminToken,
+        SPLITMIND_ENCRYPTION_KEY: encryptionKey,
+        ...FAST,
+        ...flaky(1),
+      });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toMatch(RETRY_LINE);
+      expect(verifyRuns()).toBe(2);
+      expect(result.stdout + result.stderr).not.toContain(adminToken);
+    });
+  });
+
+  describe("A4: the second verify fails too", () => {
+    it("exits 1 with the existing message, after exactly two verify runs and one retry line", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(99) });
+
+      expect(result.status).toBe(1);
+      expect(count(result.stdout, "==> Verify")).toBeGreaterThanOrEqual(1);
+      expect(result.stdout.match(new RegExp(RETRY_LINE.source, "gm")) ?? [], "retry lines").toHaveLength(1);
+      expect(verifyRuns()).toBe(2);
+      expect(providerRequests()).toHaveLength(2);
+      expect(result.stderr).toMatch(FAILED_MESSAGE);
+      expect(result.stdout).toMatch(/^\d+ of \d+ checks failed\.$/m);
+      expect(result.stdout).not.toMatch(/^All \d+ checks passed\.$/m);
+      expect(result.stdout).not.toContain("==> Deployed. Open");
+      // The deploy and its secrets are in place, and the token was shown once.
+      expect(Object.keys(readAccount().secretValues)).toHaveLength(2);
+      const token = storedAdminToken();
+      expect(count(result.stdout, token)).toBe(1);
+      expect(result.stderr).not.toContain(token);
+    });
+
+    it("the exit code and the failed count come from the second run, not the first", () => {
+      // First run: 1 request fails. Second run: the same endpoint fails again (2 in total), so both fail the same one check.
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(2) });
+
+      expect(result.status).toBe(1);
+      expect(verifyRuns()).toBe(2);
+      const retryAt = result.stdout.search(RETRY_LINE);
+      expect(retryAt).toBeGreaterThan(-1);
+      expect(result.stdout.slice(retryAt)).toMatch(/^\d+ of \d+ checks failed\.$/m);
+    });
+  });
+
+  describe("A5 (control): nothing was put this run, so a failure is real", () => {
+    it("secrets already set, token in the env, one failing check: no retry line, exit 1, one verify run", () => {
+      seedSecrets();
+
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, ...FAST, ...flaky(99) });
+
+      expect(result.status).toBe(1);
+      expect(readAccount().calls.some((call) => call.startsWith("secret put"))).toBe(false);
+      expect(result.stdout).not.toContain("retrying once");
+      expect(result.stdout).not.toMatch(RETRY_LINE);
+      expect(verifyRuns()).toBe(1);
+      expect(providerRequests()).toHaveLength(1);
+      expect(result.stderr).toMatch(FAILED_MESSAGE);
+      expect(result.stdout + result.stderr).not.toContain(adminToken);
+    });
+
+    it("a failure that is not about auth (a missing CSP header) is not retried either when nothing was put", () => {
+      seedSecrets();
+
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, ...FAST, FAKE_VERIFY_FAIL: "no-csp" });
+
+      expect(result.status).toBe(1);
+      expect(result.stdout).not.toContain("retrying once");
+      expect(verifyRuns()).toBe(1);
+    });
+  });
+
+  describe("limits of the retry", () => {
+    it("all checks pass the first time: no retry line, one verify run", () => {
+      const result = run({ ...INTERACTIVE, ...FAST });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).not.toContain("retrying once");
+      expect(verifyRuns()).toBe(1);
+    });
+
+    it("a verify that throws is not retried and keeps the #64 message, without the token", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_VERIFY_THROW: "1" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("deploy: deployed, but verify could not run:");
+      expect(result.stdout).not.toContain("retrying once");
+      const token = storedAdminToken();
+      expect(result.stderr).not.toContain(token);
+      expect(count(result.stdout, token)).toBe(1);
+      // Only the one run's first authenticated request reached the stub.
+      expect(requests().filter((request) => request.auth !== "")).toHaveLength(1);
+    });
+
+    it("npm run verify (scripts/verify-deployment.ts) never retries", () => {
+      const source = readFileSync(join(repo, "scripts/verify-deployment.ts"), "utf8");
+
+      expect(source).not.toContain("retrying once");
+      expect(source).not.toContain("SPLITMIND_VERIFY_RETRY_MS");
+    });
+  });
+
+  describe("A6: SPLITMIND_VERIFY_RETRY_MS is a test seam, honoured only with the fake wrangler", () => {
+    // Pinned export: scripts/deploy.ts exports verifyRetryMs(env?: NodeJS.ProcessEnv): number, defaulting to process.env:
+    // the wait in milliseconds before the one verify retry. SPLITMIND_VERIFY_RETRY_MS (a non-negative integer) when
+    // SPLITMIND_WRANGLER is a non-empty string, else 15000.
+    it("is exported", () => {
+      expect(typeof verifyRetryMs).toBe("function");
+    });
+
+    it("is 15000 ms by default", () => {
+      expect(verifyRetryMs({})).toBe(15_000);
+      expect(verifyRetryMs({ SPLITMIND_WRANGLER: "/tmp/fake-wrangler" })).toBe(15_000);
+    });
+
+    it("returns the override when SPLITMIND_WRANGLER is a non-empty string", () => {
+      expect(verifyRetryMs({ SPLITMIND_WRANGLER: "/tmp/fake-wrangler", SPLITMIND_VERIFY_RETRY_MS: "0" })).toBe(0);
+      expect(verifyRetryMs({ SPLITMIND_WRANGLER: "/tmp/fake-wrangler", SPLITMIND_VERIFY_RETRY_MS: "250" })).toBe(250);
+    });
+
+    it("ignores the override when SPLITMIND_WRANGLER is unset or empty", () => {
+      expect(verifyRetryMs({ SPLITMIND_VERIFY_RETRY_MS: "0" })).toBe(15_000);
+      expect(verifyRetryMs({ SPLITMIND_VERIFY_RETRY_MS: "0", SPLITMIND_WRANGLER: "" })).toBe(15_000);
+    });
+
+    it("falls back to 15000 for a value that is not a non-negative integer", () => {
+      for (const bad of ["", "abc", "-5", "1.5", "NaN"]) {
+        expect(verifyRetryMs({ SPLITMIND_WRANGLER: "/tmp/fake-wrangler", SPLITMIND_VERIFY_RETRY_MS: bad }), bad).toBe(15_000);
+      }
+    });
+  });
+
+  describe("A7: docs", () => {
+    it("docs/setup/cloudflare.md tells an SSH user to set CLOUDFLARE_API_TOKEN or forward port 8976", () => {
+      const docs = readFileSync(join(repo, "docs/setup/cloudflare.md"), "utf8").replace(/\s+/g, " ");
+
+      expect(/SSH/.test(docs), "docs mention SSH").toBe(true);
+      expect(docs.includes("ssh -L 8976:localhost:8976"), "docs give the ssh -L 8976:localhost:8976 forward").toBe(true);
+      expect(/headless/i.test(docs), "docs say headless").toBe(true);
     });
   });
 });
