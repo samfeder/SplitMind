@@ -63,6 +63,18 @@ interface Check {
   name: string;
   ok: boolean;
   detail: string;
+  /** Set on a failed check only when a just-set secret was refused (see authRefusal); deploy retries only on these. */
+  authFailure?: true;
+}
+
+type AddCheck = (name: string, ok: boolean, detail: string, authStatus?: AuthStatus) => void;
+
+/** The HTTP status of a request, and which token it carried: that decides whether the status is an auth refusal. */
+type AuthStatus = { status: number; carried: "admin" | "runtime" };
+
+/** The admin token is refused with 401 or 403; the runtime token only with 401 (a 403 there is a policy answer). */
+function authRefusal({ status, carried }: AuthStatus): boolean {
+  return status === 401 || (carried === "admin" && status === 403);
 }
 
 async function request(
@@ -160,7 +172,9 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
   const expected = allowlistedProviders(template);
   const blocked = blockedActions(template);
   const checks: Check[] = [];
-  const check = (name: string, ok: boolean, detail: string) => checks.push({ name, ok, detail });
+  const check: AddCheck = (name, ok, detail, authStatus) => {
+    checks.push({ name, ok, detail, ...(!ok && authStatus && authRefusal(authStatus) ? { authFailure: true as const } : {}) });
+  };
 
   const health = await request(origin, "GET", "/health");
   check("GET /health returns {\"ok\":true}", health.status === 200 && health.text.trim() === '{"ok":true}', describe(health));
@@ -252,7 +266,10 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
   const record = created.json as { token?: string; record?: { id?: string } } | undefined;
   if (created.status !== 200 && created.status !== 201) {
     const hint = created.status === 401 ? "; is this the admin token, not the encryption key?" : "";
-    check("create a temporary runtime token (admin token accepted)", false, describe(created) + hint);
+    check("create a temporary runtime token (admin token accepted)", false, describe(created) + hint, {
+      status: created.status,
+      carried: "admin",
+    });
     return checks;
   }
   const token = record?.token;
@@ -265,20 +282,24 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
   try {
     for (const service of expected) {
       const proxy = await request(origin, "POST", `/v1/proxy/${service}`, token, { method: "GET", path: "/" });
-      check(`raw ${service} proxy is blocked by deployment policy`, proxy.status === 403 && proxy.json?.errorCode === "proxy_blocked", describe(proxy));
+      check(`raw ${service} proxy is blocked by deployment policy`, proxy.status === 403 && proxy.json?.errorCode === "proxy_blocked", describe(proxy), { status: proxy.status, carried: "runtime" });
     }
 
     const providers = await request(origin, "GET", "/v1/providers", token);
     const services = Array.isArray(providers.json?.data)
       ? (providers.json.data as { service: string }[]).map((provider) => provider.service).sort()
       : [];
-    check(`only ${listOf(expected)} are offered`, providers.status === 200 && services.join(",") === expected.join(","), `${providers.status} [${services.join(", ")}]`);
+    check(`only ${listOf(expected)} are offered`, providers.status === 200 && services.join(",") === expected.join(","), providers.status === 200 ? `200 [${services.join(", ")}]` : describe(providers), {
+      status: providers.status,
+      carried: "runtime",
+    });
 
     const outside = await request(origin, "POST", "/v1/actions/github.get_current_user", token, {});
     check(
       "an action outside the allowlist is refused",
       outside.status >= 400 && ["unknown_action", "action_not_allowed", "action_blocked"].includes(outside.json?.errorCode ?? ""),
       describe(outside),
+      { status: outside.status, carried: "runtime" },
     );
 
     // Contrast: an allowlisted action gets past policy and fails later, on its input.
@@ -287,19 +308,23 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
       "an allowlisted action is not refused by policy",
       !["unknown_action", "action_not_allowed", "action_blocked"].includes(inside.json?.errorCode ?? "") && inside.status !== 401,
       describe(inside),
+      { status: inside.status, carried: "runtime" },
     );
 
     // Blocked ids sit inside an allowed provider (e.g. gmail.* minus mailbox settings), so the block must win.
     if (blocked.length > 0) {
       const codes: string[] = [];
+      const statuses: number[] = [];
       for (const actionId of blocked) {
         const refused = await request(origin, "POST", `/v1/actions/${encodeURIComponent(actionId)}`, token, {});
         codes.push(`${actionId}=${describe(refused)}`);
+        statuses.push(refused.status);
       }
       check(
         `the ${blocked.length} blocked action(s) are refused by policy`,
         codes.every((code) => code.endsWith(" action_blocked")),
         codes.join(", "),
+        { status: statuses.find((status) => status === 401) ?? 0, carried: "runtime" },
       );
     }
 
@@ -315,7 +340,7 @@ async function checkGuardrail(
   origin: string,
   adminToken: string,
   token: string,
-  check: (name: string, ok: boolean, detail: string) => void,
+  check: AddCheck,
 ): Promise<void> {
   const listed = await request(origin, "GET", "/api/connections", adminToken);
   const rows = Array.isArray(listed.json) ? (listed.json as unknown as Connection[]) : [];
@@ -326,6 +351,7 @@ async function checkGuardrail(
       `no default ${service} connection`,
       listed.status === 200 && defaults.length === 0,
       `${listed.status} ${mine.length} connection(s): [${mine.map((row) => row.connectionName).join(", ")}]`,
+      { status: listed.status, carried: "admin" },
     );
     if (defaults.length > 0) {
       // Never send the unnamed write when a default exists: it would land in that workspace.
@@ -356,10 +382,10 @@ async function checkGuardrail(
 
     const { actionId, input } = guardedWrites[service]!;
     const unnamed = await callTool(origin, token, "execute_action", { actionId, input });
-    check(`unnamed ${service} write is refused (MCP execute_action, no connectionName)`, unnamed.result?.ok === false, toolError(unnamed.result));
+    check(`unnamed ${service} write is refused (MCP execute_action, no connectionName)`, unnamed.result?.ok === false, toolError(unnamed.result), { status: unnamed.status, carried: "runtime" });
     const named = await callTool(origin, token, "execute_action", { actionId, input, connectionName: "default" });
     const code = (named.result?.error as { code?: string } | undefined)?.code;
-    check(`${service} write to connectionName "default" is refused`, named.result?.ok === false && code === "connection_not_found", toolError(named.result));
+    check(`${service} write to connectionName "default" is refused`, named.result?.ok === false && code === "connection_not_found", toolError(named.result), { status: named.status, carried: "runtime" });
   }
 }
 
