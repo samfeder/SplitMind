@@ -53,6 +53,7 @@ export function originProblem(origin: string, options: { loopbackHttp: boolean }
   }
   const isWeb = url.protocol === "https:" || url.protocol === "http:";
   if (url.origin !== origin) {
+    // Non-http(s) schemes never get a hint (blob:https://x is deliberately "not a URL origin").
     if (!isWeb) return "not a URL origin";
     // Never point at an origin this same call would refuse: report why that one is refused instead.
     return originProblem(url.origin, options) ?? `not in canonical form; use ${url.origin}`;
@@ -995,26 +996,27 @@ async function main(): Promise<number> {
   }
 
   const adminToken = generatedAdminToken ?? process.env.SPLITMIND_ADMIN_TOKEN?.trim();
+  // Only a Worker this deploy reported (the last `wrangler deploy` of this run) gets the admin token.
+  // Wrangler 4.150 writes workers.dev targets as https://<host> and routes and custom domains with no scheme, so a
+  // custom domain is never among the targets here (a test pins the wrangler version; see tests/deploy.test.ts).
+  const targets = lastRecord?.targets ?? [];
+  const isTarget = targets.includes(state.origin);
+  const skippedLine = `==> Deployed, but verify did not run. If ${state.origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
   if (!adminToken) {
-    console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+    console.log(isTarget ? "==> Deployed. Run npm run verify to check it (it asks for the admin token)." : skippedLine);
     return 0;
   }
   const verifyOriginError = originProblem(state.origin, { loopbackHttp: false });
   if (verifyOriginError) {
     console.error(`deploy: not running verify against ${state.origin}: ${verifyOriginError}`);
-    console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
+    console.log(`==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`);
     return 0;
   }
-  // Only a Worker this deploy reported (the last `wrangler deploy` of this run) gets the admin token.
-  const targets = lastRecord?.targets ?? [];
-  const origin = state.origin.replace(/\/$/, "");
-  if (!targets.some((target) => target.replace(/\/$/, "") === origin)) {
+  if (!isTarget) {
     console.error(
       `deploy: not running verify: ${state.origin} is not among this deploy's targets (${targets.join(", ") || "none reported"})`,
     );
-    console.log(
-      `==> Deployed, but verify did not run. If ${state.origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`,
-    );
+    console.log(skippedLine);
     return 0;
   }
   const tokenProblem = tokenCharsProblem(adminToken);
