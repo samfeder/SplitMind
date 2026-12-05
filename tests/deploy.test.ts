@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -9,6 +9,7 @@ import {
   dirtyTreeMessage,
   isInteractive,
   originProblem,
+  redact,
   secretProblem,
   staleDependencies,
   staleDependenciesMessage,
@@ -36,6 +37,25 @@ if (process.env.FAKE_PROBE_FILE) {
 }
 const save = () => fs.writeFileSync(file, JSON.stringify(state));
 const key = args.slice(0, 3).join(" ");
+// FAKE_SIGNAL_ON_CALL=<SIGNAL>:<call prefix>[:<n>] (#215): the nth (default first) call whose arguments start with the
+// prefix kills itself with the signal, as a wrangler killed by the OOM killer or Ctrl-C would. A put reads its stdin first,
+// so the parent's write completes. A shaped put (FAKE_SHAPED_STDERR_ON_PUT) writes its stderr first, then dies.
+const sigParts = (process.env.FAKE_SIGNAL_ON_CALL || "").split(":");
+const sigHit =
+  sigParts.length >= 2 &&
+  state.calls.filter((call) => call.startsWith(sigParts[1])).length === Number(sigParts[2] || 1) &&
+  args.join(" ").startsWith(sigParts[1]);
+const isPut = args[0] === "secret" && args[1] === "put";
+const dieBySignal = () => {
+  save();
+  process.kill(process.pid, sigParts[0]);
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
+  process.exit(77);
+};
+if (sigHit && !(isPut && process.env.FAKE_SHAPED_STDERR_ON_PUT === args[2])) {
+  if (isPut) fs.readFileSync(0);
+  dieBySignal();
+}
 if (args[0] === "whoami") {
   // FAKE_LOGGED_OUT=1: not authenticated until a login call has succeeded (FAKE_LOGIN_FAILS=1 makes login do nothing).
   const loggedOut = process.env.FAKE_LOGGED_OUT === "1" && !state.loggedIn;
@@ -153,6 +173,27 @@ if (args[0] === "whoami") {
     fs.writeSync(2, "fake wrangler debug log: request body " + value.slice(0, 20) + "\\n");
     fs.writeSync(1, "x".repeat(2 * 1024 * 1024));
     process.exit(0);
+  }
+  // FAKE_SHAPED_STDERR_ON_PUT=<name> (#215) plays a wrangler that writes FAKE_SHAPED_STDERR (a JSON string, so it may hold
+  // newlines and escape sequences) to stderr and exits 1 (or dies by the FAKE_SIGNAL_ON_CALL signal). Placeholders, each
+  // with empty-means-open slice bounds: {{s:a:b}} the value's slice(a, b); {{j:a:b}} the same slice of its JSON-escaped form
+  // (JSON.stringify without the quotes); {{r:n:a:b}} n copies of the value's slice(a, b); {{rand:n}} n random base64 characters.
+  if (process.env.FAKE_SHAPED_STDERR_ON_PUT === args[2]) {
+    const secret = value.replace(/\\n$/, "");
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    const bound = (text) => (text === "" || text === undefined ? undefined : Number(text));
+    const text = JSON.parse(process.env.FAKE_SHAPED_STDERR).replace(/[{][{]([a-z]+)((?::[0-9]*)*)[}][}]/g, (_whole, kind, rest) => {
+      const [first, second, third] = rest.split(":").slice(1);
+      if (kind === "s") return secret.slice(bound(first), bound(second));
+      if (kind === "j") return escaped.slice(bound(first), bound(second));
+      if (kind === "r") return secret.slice(bound(second), bound(third)).repeat(Number(first));
+      return require("node:crypto").randomBytes(Number(first)).toString("base64").slice(0, Number(first));
+    });
+    (state.echoed = state.echoed || []).push(value);
+    save();
+    fs.writeSync(2, text);
+    if (sigHit) dieBySignal();
+    process.exit(1);
   }
   // FAKE_TAIL_ON_PUT=<name> plays a wrangler that exits 1 with stderr ending in the first FAKE_TAIL_LEN (default 12)
   // characters of the value, with no newline after them: output cut off in the middle of the secret.
@@ -4655,6 +4696,709 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
       expect(/SSH/.test(docs), "docs mention SSH").toBe(true);
       expect(docs.includes("ssh -L 8976:localhost:8976"), "docs give the ssh -L 8976:localhost:8976 forward").toBe(true);
       expect(/headless/i.test(docs), "docs say headless").toBe(true);
+    });
+  });
+});
+
+// #215: redact() on a failed wrangler's stderr caught only whole copies of a secret and a cut-off prefix at the very end of
+// the output. A partial value followed by a newline or ANSI reset, a partial value mid-output, a JSON-escaped copy and a
+// value split across lines got through. And a wrangler killed by a signal was reported as `failed (exit null)`.
+describe("wider redaction and signal names (#215)", { timeout: 30_000 }, () => {
+  let healthStub: string;
+  beforeEach(() => {
+    healthStub = join(dir, "health-stub.mjs");
+    writeFileSync(healthStub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}) {
+    return deployWith({ NODE_OPTIONS: `--import=${healthStub}`, ...env });
+  }
+
+  /** A random 44-character base64 value, as deploy generates (and as the admin token and the key may be given). */
+  const randomSecret = () => randomBytes(32).toString("base64");
+
+  /**
+   * Brute-force oracle: does `output` hold any `length` consecutive characters of `form`? Checks every window by plain
+   * substring search, a different way from any run-merging an implementation does.
+   */
+  function holdsRun(output: string, form: string, length = 8): boolean {
+    for (let at = 0; at + length <= form.length; at++) {
+      if (output.includes(form.slice(at, at + length))) return true;
+    }
+    return false;
+  }
+  const escapedForm = (secret: string) => JSON.stringify(secret).slice(1, -1);
+
+  /**
+   * Draws random secrets until `ok` accepts one. Used where a test places a piece of the secret next to other text and
+   * expects that text NOT to be absorbed into the run: for some random values the next character happens to continue
+   * the secret (or the pieces happen to join into an 8-character run), and the test would then be right to see a longer
+   * redaction. Every use below states the condition it removes.
+   */
+  function drawSecret(ok: (secret: string) => boolean): string {
+    for (let attempt = 0; attempt < 10_000; attempt++) {
+      const secret = randomSecret();
+      if (ok(secret)) return secret;
+    }
+    throw new Error("no random secret met the condition");
+  }
+  /** The next character after "near <12 chars>\n" is the "m" of "more text": it continues the secret iff secret[12] is "m". */
+  const notFollowedByM = (secret: string) => secret[12] !== "m";
+
+  /**
+   * Runs a deploy whose put of ADMIN (secrets from the environment, so the test knows the value) makes the fake wrangler
+   * write `template` to stderr and exit 1, or die by `signal`. See FAKE_SHAPED_STDERR_ON_PUT in the fake.
+   */
+  function failingPut(template: string, options: { admin?: string; key?: string; signal?: string; name?: string } = {}) {
+    const name = options.name ?? ADMIN;
+    const admin = options.admin ?? randomSecret();
+    const key = options.key ?? randomSecret();
+    const result = run({
+      SPLITMIND_ADMIN_TOKEN: admin,
+      SPLITMIND_ENCRYPTION_KEY: key,
+      FAKE_SHAPED_STDERR_ON_PUT: name,
+      FAKE_SHAPED_STDERR: JSON.stringify(template),
+      ...(options.signal ? { FAKE_SIGNAL_ON_CALL: `${options.signal}:secret put ${name}` } : {}),
+    });
+    const secret = name === ADMIN ? admin : key;
+    return { result, secret, admin, key, output: result.stdout + result.stderr };
+  }
+
+  /** The same through a generated secret (interactive), where the test learns the value only from what the fake saw. */
+  function failingGeneratedPut(template: string, name = ADMIN) {
+    const result = run({ ...INTERACTIVE, FAKE_SHAPED_STDERR_ON_PUT: name, FAKE_SHAPED_STDERR: JSON.stringify(template) });
+    const [value] = (readAccount().echoed ?? []).map((v) => v.replace(/\n$/, ""));
+    return { result, secret: value!, output: result.stdout + result.stderr };
+  }
+
+  /** Whatever else happened, neither secret is on any path in full or as a long piece. */
+  function expectNoSecrets(output: string, ...secrets: string[]): void {
+    for (const secret of secrets) {
+      expect(output).not.toContain(secret);
+      expect(holdsRun(output, secret), "no 8-character run of a secret in the output").toBe(false);
+    }
+  }
+
+  const REDACTED = "[redacted]";
+
+  describe("A1: a partial value followed by a newline is redacted", () => {
+    it("near <12 chars>\\nmore text\\n: the prefix appears nowhere and [redacted] does", () => {
+      // The secret is drawn so that its 13th character is not the "m" that starts the next line (see notFollowedByM).
+      const { result, secret, output } = failingPut("near {{s:0:12}}\nmore text\n", { admin: drawSecret(notFollowedByM) });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(0, 12));
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(`near ${REDACTED}\nmore text\n`);
+      expect(result.stderr).toContain(`wrangler secret put ${ADMIN} failed (exit 1)`);
+    });
+
+    it("the same through a generated secret, where the value is only known from what wrangler saw", () => {
+      // The value is generated by deploy, so it cannot be drawn: a space before the newline ends the run whatever it is.
+      const { result, secret, output } = failingGeneratedPut("near {{s:0:12}} \nmore text\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(secret).toMatch(/^[A-Za-z0-9+/]{43}=$/);
+      expect(output).not.toContain(secret.slice(0, 12));
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(`near ${REDACTED} \nmore text\n`);
+      expect(result.stderr).toContain(`the admin token was not set (wrangler secret put ${ADMIN} failed (exit 1)). Re-run deploy:`);
+    });
+
+    it("the same for the encryption key", () => {
+      const { result, secret, output } = failingPut("near {{s:0:12}}\nmore text\n", { name: KEY, key: drawSecret(notFollowedByM) });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(0, 12));
+      expect(result.stderr).toContain(`near ${REDACTED}\nmore text\n`);
+    });
+  });
+
+  describe("A2: a partial value mid-output is redacted (any run of 8 or more characters)", () => {
+    it("x <20 chars from the middle> y: the slice appears nowhere, one [redacted] stands in for it", () => {
+      const { result, secret, output } = failingPut("x {{s:10:30}} y\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(10, 30));
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(`x ${REDACTED} y\n`);
+    });
+
+    it("the same through a generated secret", () => {
+      const { result, secret, output } = failingGeneratedPut("x {{s:10:30}} y\n", KEY);
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(10, 30));
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(`x ${REDACTED} y\n`);
+    });
+
+    it("a run of exactly 8 characters is redacted (threshold from above)", () => {
+      const { result, secret, output } = failingPut("x {{s:10:18}} y\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(10, 18));
+      expect(result.stderr).toContain(`x ${REDACTED} y\n`);
+    });
+
+    it("a run at the very end of the secret, and one at the very start, in the same output: two runs, two [redacted]", () => {
+      const { result, secret, output } = failingPut("a {{s:0:12}} b {{s:30:}} c\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(0, 12));
+      expect(output).not.toContain(secret.slice(30));
+      expect(result.stderr).toContain(`a ${REDACTED} b ${REDACTED} c\n`);
+    });
+
+    it("a maximal run is replaced once, not once per window; two runs apart by a non-secret character stay two", () => {
+      const one = failingPut("x {{s:2:42}} y\n");
+      expect(one.result.status, one.result.stderr).toBe(1);
+      expect(one.result.stderr).toContain(`x ${REDACTED} y\n`);
+      expect(one.result.stderr.split(REDACTED)).toHaveLength(2);
+
+      // "!" is not a base64 character, so it ends the first run and starts nothing.
+      const two = failingPut("x {{s:0:10}}!{{s:20:30}} y\n");
+      expect(two.result.status, two.result.stderr).toBe(1);
+      expect(two.result.stderr).toContain(`x ${REDACTED}!${REDACTED} y\n`);
+      expect(holdsRun(two.output, two.secret)).toBe(false);
+    });
+
+    it("the whole secret printed twice, and a run on either side of other text, are all redacted in one pass", () => {
+      const { result, output, secret } = failingPut("{{s::}} then {{s:5:20}} then {{s::}}\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret);
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(`${REDACTED} then ${REDACTED} then ${REDACTED}\n`);
+    });
+  });
+
+  describe("A3: a JSON-escaped copy is redacted (a value holding a double quote and a backslash)", () => {
+    // The admin token may be any printable ASCII of 32+ characters, so an environment-sourced one can hold " and \.
+    // A double quote or backslash every 5th character keeps every plain stretch under 8 characters, so only the
+    // escaped form (\" and \\) can be matched as a whole or in long pieces.
+    function trickyToken(): string {
+      const base = randomBytes(33).toString("base64");
+      let token = "";
+      for (let at = 0; at < base.length; at++) {
+        token += base[at];
+        if (at % 5 === 4) token += at % 10 === 4 ? '"' : "\\";
+      }
+      return token;
+    }
+
+    it("the fixture is what the test says it is: valid for the admin token, escapes differ, no plain stretch reaches 8", () => {
+      const token = trickyToken();
+
+      expect(secretProblem(ADMIN, token)).toBeUndefined();
+      expect(escapedForm(token)).not.toBe(token);
+      expect(escapedForm(token)).toContain('\\"');
+      expect(escapedForm(token)).toContain("\\\\");
+      expect(Math.max(...token.split(/["\\]/).map((part) => part.length))).toBeLessThan(8);
+    });
+
+    it("the whole escaped copy, as a JSON log line prints it, leaves no 8-character run of the escaped form", () => {
+      const admin = trickyToken();
+      const { result, output } = failingPut('{"body": "{{j::}}"}\n', { admin });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(holdsRun(output, escapedForm(admin)), "an 8-character run of the escaped form").toBe(false);
+      expect(output).not.toContain(escapedForm(admin));
+      expect(output).not.toContain(admin);
+      expect(result.stderr).toContain(`{"body": "${REDACTED}"}\n`);
+    });
+
+    it("an escaped piece mid-output (28 characters of the escaped form) is redacted too", () => {
+      const admin = trickyToken();
+      const { result, output } = failingPut("x {{j:7:35}} y\n", { admin });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(holdsRun(output, escapedForm(admin))).toBe(false);
+      expect(result.stderr).toContain(`x ${REDACTED} y\n`);
+    });
+
+    it("the raw copy of the same value is still redacted whole", () => {
+      const admin = trickyToken();
+      const { result, output } = failingPut("body {{s::}} end\n", { admin });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(admin);
+      expect(result.stderr).toContain(`body ${REDACTED} end\n`);
+    });
+
+    it("an ordinary value (nothing to escape) prints no escaped copy of its own: the rule does not mangle other text", () => {
+      const { result, secret } = failingPut('{"error": "bad request", "path": "/accounts/secrets"}\n');
+
+      expect(escapedForm(secret)).toBe(secret);
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain('{"error": "bad request", "path": "/accounts/secrets"}\n');
+      expect(result.stderr).not.toContain(REDACTED);
+    });
+  });
+
+  describe("A4: a value split across lines is redacted", () => {
+    it("<22 chars>\\n<the rest>\\n: no 8-character run of the secret survives", () => {
+      const { result, secret, output } = failingPut("{{s:0:22}}\n{{s:22:}}\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(REDACTED);
+      expect(result.stderr).toContain(`wrangler secret put ${ADMIN} failed (exit 1)`);
+    });
+
+    it("the same through a generated secret", () => {
+      const { result, secret, output } = failingGeneratedPut("{{s:0:22}}\n{{s:22:}}\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(REDACTED);
+    });
+
+    it("split with a Windows line ending", () => {
+      const { result, secret, output } = failingPut("{{s:0:22}}\r\n{{s:22:}}\r\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(REDACTED);
+    });
+
+    it("a short first piece (5 characters, under the run threshold on its own) is redacted with its line, because the lines joined cover a run", () => {
+      const { result, secret, output } = failingPut("head {{s:0:5}}\n{{s:5:}}\ntail\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(0, 5) + "\n");
+      expect(output).not.toContain(`head ${secret.slice(0, 5)}`);
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain("head ");
+      expect(result.stderr).toContain("\ntail\n");
+    });
+
+    it("two short pieces of a middle slice, one per line: both are gone", () => {
+      const { result, secret, output } = failingPut("x {{s:10:15}}\n{{s:15:20}} y\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(10, 15));
+      expect(output).not.toContain(secret.slice(15, 20));
+      expect(result.stderr).toContain("x ");
+      expect(result.stderr).toContain(" y\n");
+    });
+
+    it("two unrelated short lines that are each under 8 characters of the secret and do not join into one are left alone", () => {
+      // Seven consecutive characters of the secret, a newline, and seven more from far away: joined they do not form a
+      // run of the secret (they are not adjacent in it), so neither line is touched.
+      // Drawn so that the two pieces, joined, hold no 8-character run of the secret (for about 6% of random values
+      // they do, e.g. when the first piece's last character is followed in the secret by the second piece's first).
+      const admin = drawSecret((value) => !holdsRun(value.slice(0, 7) + value.slice(30, 37), value));
+      const { result, secret } = failingPut("{{s:0:7}}\n{{s:30:37}}\n", { admin });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`${secret.slice(0, 7)}\n${secret.slice(30, 37)}\n`);
+      expect(result.stderr).not.toContain(REDACTED);
+    });
+  });
+
+  describe("A5: a cut-off prefix at the end, followed only by whitespace or ANSI sequences, is redacted", () => {
+    it("<6 chars> ESC[0m \\n: the 6-character prefix appears nowhere", () => {
+      const { result, secret, output } = failingPut("failed near {{s:0:6}}\u001b[0m\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(0, 6));
+      expect(output).not.toContain(secret.slice(0, 4));
+      expect(result.stderr).toContain(`failed near ${REDACTED}`);
+    });
+
+    it("through a generated secret", () => {
+      const { result, secret, output } = failingGeneratedPut("failed near {{s:0:6}}\u001b[0m\n", KEY);
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret.slice(0, 6));
+      expect(result.stderr).toContain(`failed near ${REDACTED}`);
+    });
+
+    it("trailing spaces, a bare newline, a CRLF, a color code with parameters and several resets all count as trailing", () => {
+      for (const tail of ["\n", "  \n", "\r\n", " \t \n\n", "\u001b[1;31m\n", "\u001b[0m\u001b[0m", "\u001b[0m \n \u001b[39m\n"]) {
+        const { result, secret, output } = failingPut(`failed near {{s:0:9}}${tail}`);
+
+        expect(result.status, JSON.stringify(tail)).toBe(1);
+        expect(output, JSON.stringify(tail)).not.toContain(secret.slice(0, 5));
+        expect(result.stderr, JSON.stringify(tail)).toContain(`failed near ${REDACTED}`);
+      }
+    });
+
+    it("a prefix of 4 characters (the shortest that counts) before an ANSI reset is redacted; 3 is not", () => {
+      const four = failingPut("near {{s:0:4}}\u001b[0m\n");
+      expect(four.result.status, four.result.stderr).toBe(1);
+      expect(four.result.stderr).toContain(`near ${REDACTED}`);
+      expect(four.result.stderr).not.toContain(`near ${four.secret.slice(0, 4)}`);
+
+      const three = failingPut("near {{s:0:3}}\u001b[0m\n");
+      expect(three.result.status, three.result.stderr).toBe(1);
+      expect(three.result.stderr).toContain(`near ${three.secret.slice(0, 3)}\u001b[0m\n`);
+      expect(three.result.stderr).not.toContain(REDACTED);
+    });
+
+    it("a prefix of the secret NOT at the end, followed by ordinary text, is not a trailing prefix (6 characters mid-output stay)", () => {
+      const { result, secret } = failingPut("near {{s:0:6}} and then more words\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`near ${secret.slice(0, 6)} and then more words\n`);
+    });
+  });
+
+  describe("A6: a wrangler killed by a signal is named by the signal, never `exit null`", () => {
+    const NOT_EXIT_NULL = (result: ReturnType<typeof run>) => {
+      expect(result.stderr).not.toContain("exit null");
+      expect(result.stdout).not.toContain("exit null");
+    };
+
+    it("a generated admin-token put killed with SIGKILL: 'was not set (... failed (signal SIGKILL))', then the rotation hint", () => {
+      const result = run({ ...INTERACTIVE, FAKE_SIGNAL_ON_CALL: `SIGKILL:secret put ${ADMIN}` });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(
+        `the admin token was not set (wrangler secret put ${ADMIN} failed (signal SIGKILL)). Re-run deploy:`,
+      );
+      expect(result.stderr).toContain("rotate the admin token (docs/security.md#rotate-the-admin-token)");
+      expect(result.stderr).not.toMatch(/bootstrap/i);
+      expect(result.stderr).not.toContain("could not start wrangler");
+      NOT_EXIT_NULL(result);
+    });
+
+    it("a generated encryption-key put killed with SIGTERM names SIGTERM, with no rotation hint", () => {
+      const result = run({ ...INTERACTIVE, FAKE_SIGNAL_ON_CALL: `SIGTERM:secret put ${KEY}` });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(
+        `the encryption key was not set (wrangler secret put ${KEY} failed (signal SIGTERM)). Re-run deploy:`,
+      );
+      expect(result.stderr).not.toContain("rotate the admin token");
+      NOT_EXIT_NULL(result);
+    });
+
+    it("an environment-sourced put killed with SIGKILL: 'wrangler secret put ... failed (signal SIGKILL)'", () => {
+      const result = run({
+        SPLITMIND_ADMIN_TOKEN: adminToken,
+        SPLITMIND_ENCRYPTION_KEY: encryptionKey,
+        FAKE_SIGNAL_ON_CALL: `SIGKILL:secret put ${KEY}`,
+      });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`wrangler secret put ${KEY} failed (signal SIGKILL)`);
+      NOT_EXIT_NULL(result);
+      expectNoSecrets(result.stdout + result.stderr, adminToken, encryptionKey);
+    });
+
+    it("a put that wrote a cut-off value to stderr and then died by a signal is redacted as a non-zero exit is", () => {
+      const { result, secret, output } = failingPut("near {{s:0:12}}\nmore text\n", {
+        signal: "SIGKILL",
+        admin: drawSecret(notFollowedByM),
+      });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`wrangler secret put ${ADMIN} failed (signal SIGKILL)`);
+      NOT_EXIT_NULL(result);
+      expect(output).not.toContain(secret.slice(0, 12));
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(`near ${REDACTED}\nmore text\n`);
+    });
+
+    it("whoami killed by a signal is rethrown with the signal named: no browser login, no 'not logged in'", () => {
+      for (const signal of ["SIGKILL", "SIGTERM"]) {
+        setAccount({ calls: [], d1: [], kv: [], secrets: [], secretValues: {}, deployedOrigins: [] });
+        const result = run({ ...INTERACTIVE, FAKE_SIGNAL_ON_CALL: `${signal}:whoami` });
+
+        expect(result.status, signal).toBe(1);
+        expect(result.stderr, signal).toContain(`deploy: wrangler whoami --json failed (signal ${signal})`);
+        NOT_EXIT_NULL(result);
+        expect(result.stderr, signal).not.toMatch(/not logged in/i);
+        expect(result.stderr, signal).not.toMatch(/rejected/i);
+        expect(result.stdout, signal).not.toContain("opening a browser");
+        expect(result.stdout, signal).not.toContain("wrangler whoami failed");
+        expect(readAccount().calls, signal).toEqual(["whoami --json"]);
+      }
+    });
+
+    it("whoami killed by a signal with CLOUDFLARE_API_TOKEN set is not blamed on the token", () => {
+      const result = run({ FAKE_SIGNAL_ON_CALL: "SIGKILL:whoami", CLOUDFLARE_API_TOKEN: "fake-cloudflare-token" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("deploy: wrangler whoami --json failed (signal SIGKILL)");
+      expect(result.stderr).not.toContain("CLOUDFLARE_API_TOKEN");
+      NOT_EXIT_NULL(result);
+      expect(readAccount().calls).toEqual(["whoami --json"]);
+    });
+
+    it("the whoami after a login killed by a signal is reported the same way, not as 'still not logged in'", () => {
+      const result = run({ ...INTERACTIVE, FAKE_LOGGED_OUT: "1", FAKE_SIGNAL_ON_CALL: "SIGTERM:whoami:2" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("deploy: wrangler whoami --json failed (signal SIGTERM)");
+      expect(result.stderr).not.toMatch(/still not logged in/i);
+      NOT_EXIT_NULL(result);
+      expect(readAccount().calls.slice(0, 3)).toEqual(["whoami --json", "login", "whoami --json"]);
+    });
+
+    it("other wrangler calls killed by a signal name it too (d1 list)", () => {
+      const result = run({ FAKE_SIGNAL_ON_CALL: "SIGKILL:d1 list" });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("failed (signal SIGKILL)");
+      NOT_EXIT_NULL(result);
+    });
+
+    it("a bootstrap script killed by a signal: 'scripts/bootstrap.sh failed (signal SIGKILL)'", () => {
+      rmSync(join(engine, "node_modules"), { recursive: true });
+      const script = join(dir, "killed-bootstrap.sh");
+      writeFileSync(script, "#!/bin/sh\nkill -KILL $$\n");
+      chmodSync(script, 0o755);
+
+      const result = run({ ...INTERACTIVE, SPLITMIND_BOOTSTRAP: script });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("scripts/bootstrap.sh failed (signal SIGKILL); fix the error above and re-run npm run deploy");
+      NOT_EXIT_NULL(result);
+    });
+
+    it("an engine build step killed by a signal: 'npm run build:web failed (signal SIGKILL)'", () => {
+      writeFileSync(
+        join(engine, "package.json"),
+        JSON.stringify({
+          type: "module",
+          version: "1.9.2",
+          scripts: { "generate:catalog": GENERATE, "build:web": "kill -KILL $PPID" },
+        }),
+      );
+
+      const result = run();
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("npm run build:web failed (signal SIGKILL)");
+      NOT_EXIT_NULL(result);
+    });
+
+    it("a wrangler that exits non-zero is still 'exit N' (unchanged)", () => {
+      const result = run({ ...INTERACTIVE, FAKE_FAIL_SECRET_PUT: ADMIN });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`wrangler secret put ${ADMIN} failed (exit 1)`);
+      expect(result.stderr).not.toContain("signal");
+    });
+  });
+
+  describe("A7: controls", () => {
+    it("a run of 7 characters mid-output is forwarded as written (the threshold from below)", () => {
+      const { result, secret } = failingPut("x {{s:10:17}} y\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`x ${secret.slice(10, 17)} y\n`);
+      expect(result.stderr).not.toContain(REDACTED);
+    });
+
+    it("a 7-character run and an 8-character run in one output: only the 8 goes", () => {
+      const { result, secret } = failingPut("a {{s:3:10}} b {{s:20:28}} c\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`a ${secret.slice(3, 10)} b ${REDACTED} c\n`);
+    });
+
+    it("stderr with nothing of the secret in it passes through intact, byte for byte", () => {
+      const text = "Error: Authentication error [code: 10000]\n  at fetch (wrangler/src/cfetch.ts:12:34)\n\u001b[31mX [ERROR]\u001b[0m A request to the Cloudflare API failed.\n\n";
+      const { result } = failingPut(text);
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(text);
+      expect(result.stderr).not.toContain(REDACTED);
+    });
+
+    it("the whole value still goes wherever it appears (the earlier #210 rule) and wrangler's other words stay", () => {
+      const { result, secret, output } = failingPut("request body {{s::}} rejected\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(output).not.toContain(secret);
+      expect(result.stderr).toContain(`request body ${REDACTED} rejected\n`);
+    });
+
+    it("the other secret, which was never put, is on no path", () => {
+      const { result, key, admin, output } = failingPut("near {{s:0:12}}\nmore text\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expectNoSecrets(output, key);
+      expect(output).not.toContain(admin);
+    });
+
+    it("a successful put prints nothing of the secret and no redaction marker", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey });
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout + result.stderr).not.toContain(REDACTED);
+      expectNoSecrets(result.stdout + result.stderr, adminToken, encryptionKey);
+    });
+
+    it("a spawn error on a put still withholds stderr, and says so (the #210 path is unchanged)", () => {
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, SPLITMIND_ENCRYPTION_KEY: encryptionKey, FAKE_PREFIX_FLOOD_ON_PUT: ADMIN });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain("(wrangler's output was withheld because it may hold the secret)");
+      expect(result.stderr).toContain(`wrangler secret put ${ADMIN} failed (ENOBUFS)`);
+      expect(result.stdout + result.stderr).not.toContain(adminToken.slice(0, 8));
+    });
+
+    it("no digit, length or piece of the secret is added to the marker: it is the bare text [redacted]", () => {
+      const { result } = failingPut("x {{s:10:30}} y\n");
+
+      expect(result.stderr).toMatch(/x \[redacted\] y\n/);
+      expect(result.stderr).not.toMatch(/\[redacted[^\]]/);
+      expect(result.stderr).not.toMatch(/\[redacted\]\(/);
+    });
+
+    it("a long stderr of 7-character pieces of the secret comes back intact through a real deploy", () => {
+      // Drawn so that no 8 consecutive characters of the output (line breaks removed) are part of the secret: the
+      // repeated piece, in every rotation, and its joins with "start" and "end". Timing is checked on redact() itself.
+      const joined = (value: string) => "start" + value.slice(10, 17).repeat(3) + "end";
+      const admin = drawSecret((value) => !holdsRun(joined(value), value));
+      const { result, secret } = failingPut("start\n{{r:1000:10:17}}\nend\n", { admin });
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain(`start\n${secret.slice(10, 17).repeat(1000)}\nend\n`);
+      expect(result.stderr).not.toContain(REDACTED);
+    });
+
+    it("a long stderr that holds the secret in many places has every copy redacted through a real deploy", () => {
+      const { result, secret, output } = failingPut("{{rand:20000}}\n{{r:300:5:30}}\n{{rand:10000}}\n{{s:0:6}}\n");
+
+      expect(result.status, result.stderr).toBe(1);
+      expect(holdsRun(output, secret)).toBe(false);
+      expect(result.stderr).toContain(REDACTED);
+    });
+  });
+
+  // R2/R3: redact() called directly, with literal secrets and a brute-force expectation, so that timing is measured on the
+  // function alone (a whole deploy adds seconds of its own) and nothing depends on a random value.
+  describe("redact called directly (round 2)", () => {
+    // 44 distinct characters: no 8-character stretch that repeats a character can be part of it.
+    const S = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr";
+    // A value with a double quote and a backslash, so its JSON-escaped form differs.
+    const Q = 'ab"cd\\efghijklmnopqrstuvwxyz0123456789ABCDEFGH';
+    const timed = <T>(work: () => T): { value: T; ms: number } => {
+      const started = performance.now();
+      const value = work();
+      return { value, ms: performance.now() - started };
+    };
+
+    it("is exported, and an absent secret or output changes nothing", () => {
+      expect(typeof redact).toBe("function");
+      expect(redact("some output\n", undefined)).toBe("some output\n");
+      expect(redact("some output\n", "")).toBe("some output\n");
+      expect(redact(null, S)).toBe("");
+      expect(redact(undefined, S)).toBe("");
+    });
+
+    it("the pinned shapes of A1, A2, A4 and A5, with literal expected text", () => {
+      expect(redact(`near ${S.slice(0, 12)}\nmore text\n`, S)).toBe("near [redacted]\nmore text\n");
+      expect(redact(`x ${S.slice(10, 30)} y\n`, S)).toBe("x [redacted] y\n");
+      expect(redact(`${S.slice(0, 22)}\n${S.slice(22)}\n`, S)).toBe("[redacted]\n");
+      expect(redact(`${S.slice(0, 22)}\r\n${S.slice(22)}\r\n`, S)).toBe("[redacted]\r\n");
+      expect(redact(`head ${S.slice(0, 5)}\n${S.slice(5)}\ntail\n`, S)).toBe("head [redacted]\ntail\n");
+      expect(redact(`failed near ${S.slice(0, 6)}\u001b[0m\n`, S)).toBe("failed near [redacted]\u001b[0m\n");
+    });
+
+    it("the threshold: 7 characters stay, 8 go", () => {
+      expect(redact(`x ${S.slice(10, 17)} y`, S)).toBe(`x ${S.slice(10, 17)} y`);
+      expect(redact(`x ${S.slice(10, 18)} y`, S)).toBe("x [redacted] y");
+    });
+
+    it("a JSON-escaped copy goes whole, and so does a long piece of it", () => {
+      const escaped = JSON.stringify(Q).slice(1, -1);
+      expect(escaped).not.toBe(Q);
+      expect(redact(`{"b": "${escaped}"}\n`, Q)).toBe('{"b": "[redacted]"}\n');
+      expect(redact(`x ${escaped.slice(3, 30)} y`, Q)).toBe("x [redacted] y");
+      expect(redact(`x ${Q} y`, Q)).toBe("x [redacted] y");
+    });
+
+    it("a trailing prefix before cursor and erase sequences, not only colour resets", () => {
+      expect(redact(`near ${S.slice(0, 6)}\u001b[2K\n`, S)).toBe("near [redacted]\u001b[2K\n");
+      expect(redact(`near ${S.slice(0, 6)}\u001b[?25h`, S)).toBe("near [redacted]\u001b[?25h");
+      expect(redact(`near ${S.slice(0, 6)}\u001b[1;31m \t\n\u001b[0m`, S)).toBe("near [redacted]\u001b[1;31m \t\n\u001b[0m");
+      expect(redact(`near ${S.slice(0, 3)}\u001b[0m\n`, S)).toBe(`near ${S.slice(0, 3)}\u001b[0m\n`);
+    });
+
+    it("trailing noise is scanned in linear time: 100000 spaces, then 'x', is unchanged in under a second", () => {
+      const text = " ".repeat(100_000) + "x";
+      const { value, ms } = timed(() => redact(text, S));
+
+      expect(value).toBe(text);
+      expect(ms).toBeLessThan(1000);
+    });
+
+    it("30000 repetitions of ' ESC[0m', then 'x', is unchanged in under a second", () => {
+      const text = " \u001b[0m".repeat(30_000) + "x";
+      const { value, ms } = timed(() => redact(text, S));
+
+      expect(value).toBe(text);
+      expect(ms).toBeLessThan(1000);
+    });
+
+    it("a prefix followed by 100000 spaces is still found, in under a second", () => {
+      const { value, ms } = timed(() => redact(`${S.slice(0, 6)}${" ".repeat(100_000)}`, S));
+
+      expect(value).toBe(`[redacted]${" ".repeat(100_000)}`);
+      expect(ms).toBeLessThan(1000);
+    });
+
+    it("400 KB made of 7-character pieces of the secret is unchanged, in under 2 seconds", () => {
+      const piece = S.slice(10, 17);
+      // Premise: nothing in the text, line breaks removed, is an 8-character stretch of the secret.
+      expect(holdsRun("start" + piece.repeat(3) + "end", S)).toBe(false);
+      const text = `start\n${piece.repeat(58_000)}\nend\n`;
+      const { value, ms } = timed(() => redact(text, S));
+
+      expect(value).toBe(text);
+      expect(ms).toBeLessThan(2000);
+    });
+
+    it("3000 whole copies among other text are each replaced, in under 2 seconds", () => {
+      const filler = "lorem ipsum dolor sit amet. ";
+      const { value, ms } = timed(() => redact(filler + `copy ${S}\n`.repeat(3000), S));
+
+      expect(value).toBe(filler + "copy [redacted]\n".repeat(3000));
+      expect(ms).toBeLessThan(2000);
+    });
+
+    it("3000 partial copies, and 2000 copies split across lines, in under 2 seconds each", () => {
+      const partial = timed(() => redact(`p ${S.slice(5, 30)}\n`.repeat(3000), S));
+      expect(partial.value).toBe("p [redacted]\n".repeat(3000));
+      expect(partial.ms).toBeLessThan(2000);
+
+      const split = timed(() => redact(`${S.slice(0, 22)}\n${S.slice(22)}\n`.repeat(2000), S));
+      expect(split.value).toBe("[redacted]\n".repeat(2000));
+      expect(split.ms).toBeLessThan(2000);
+    });
+
+    it("200 KB of unrelated text with a few copies in it is redacted exactly, in under 2 seconds", () => {
+      const filler = "the quick brown fox jumps over the lazy dog; ".repeat(4500);
+      const { value, ms } = timed(() => redact(`${filler}${S}\n${filler}${S.slice(3, 40)} end\n${filler}`, S));
+
+      expect(value).toBe(`${filler}[redacted]\n${filler}[redacted] end\n${filler}`);
+      expect(ms).toBeLessThan(2000);
+    });
+  });
+
+  describe("decisions 2 and 3: constants and comments", () => {
+    const source = readFileSync(join(repo, "scripts/deploy.ts"), "utf8");
+
+    it("MIN_SECRET_RUN = 8 sits next to MIN_SECRET_PREFIX", () => {
+      expect(source).toMatch(/const MIN_SECRET_PREFIX = 4;\s*\nconst MIN_SECRET_RUN = 8;/);
+    });
+
+    it("the putGenerated docblock says wrangler() withholds stderr on spawn errors and redacts it on non-zero exits", () => {
+      const at = source.indexOf("function putGenerated");
+      const docblock = source.slice(source.lastIndexOf("/**", at), at);
+
+      expect(docblock).not.toContain("redacts the value from any stderr it forwards");
+      expect(docblock).toMatch(/withhold/i);
+      expect(docblock).toMatch(/spawn error/i);
+      expect(docblock).toMatch(/redact/i);
+      expect(docblock).toMatch(/non-zero/i);
     });
   });
 });
