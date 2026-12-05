@@ -1034,11 +1034,13 @@ async function main(): Promise<number> {
     if (firstFailures > 0 && putSecretsThisRun && !leftToken) {
       // Secrets set a moment ago may still be propagating: show this run, wait, and verify once more.
       printChecks(checks);
+      console.log(`${firstFailures} of ${checks.length} checks failed on the first run.`);
       const wait = verifyRetryMs();
       console.log(
         `    ${firstFailures} check(s) failed right after setting secrets; retrying once in ${wait / 1000}s in case they are still propagating`,
       );
       await new Promise((resolve) => setTimeout(resolve, wait));
+      console.log("==> Verify (second run)");
       checks = await verify(state.origin, adminToken);
     }
   } catch (error) {
