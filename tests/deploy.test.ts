@@ -1916,6 +1916,8 @@ const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
 // FAKE_FLAKY_AUTH="<METHOD> <path>:<n>" answers the first n requests to that endpoint 401 unauthorized, as a secret that has
 // not propagated yet would, and then answers normally (the counter lives in the deploy process, so it spans both verify runs).
 // FAKE_DELETE_FAILS=1 answers every DELETE of a runtime token 500, so verify's "temporary runtime token deleted" check fails.
+// FAKE_ANSWERS="<METHOD> <path>=<status>,..." answers every request to those endpoints with that status and errorCode
+// "internal", on every run (a per-action status seam; combine it with FAKE_FLAKY_AUTH to mix a 401 with another answer).
 // FAKE_THROW_ON_SECOND_RUN=1 makes the second POST /api/runtime-tokens (the second verify run's first authenticated request)
 // throw, with its Authorization header in the message, as a dropped connection would (#221).
 // Every logged line also carries ts (Date.now()).
@@ -1938,7 +1940,8 @@ globalThis.fetch = async (input, init = {}) => {
   }
   // FAKE_VERIFY_THROW=1: a request that carries a credential fails the way fetch does, with the header in the message.
   if (process.env.FAKE_VERIFY_THROW === "1" && auth) throw new TypeError("fetch failed while sending " + auth);
-  const key = method + " " + url.pathname;
+  // A saved origin with a trailing slash makes deploy request //health; a real server serves it, so the stand-in does too (#1493).
+  const key = method + " " + (url.pathname.startsWith("//") ? url.pathname.slice(1) : url.pathname);
   if (process.env.FAKE_THROW_ON_SECOND_RUN === "1" && key === "POST /api/runtime-tokens" && ++tokenPosts >= 2) {
     throw new TypeError("fetch failed while sending " + auth);
   }
@@ -1946,6 +1949,13 @@ globalThis.fetch = async (input, init = {}) => {
     const cut = process.env.FAKE_FLAKY_AUTH.lastIndexOf(":");
     if (key === process.env.FAKE_FLAKY_AUTH.slice(0, cut) && flakySeen++ < Number(process.env.FAKE_FLAKY_AUTH.slice(cut + 1))) {
       return reply(401, { errorCode: "unauthorized" });
+    }
+  }
+  // FAKE_ANSWERS="<METHOD> <path>=<status>,..." answers every request to that endpoint with that status, on every run (#1493).
+  if (process.env.FAKE_ANSWERS) {
+    for (const entry of process.env.FAKE_ANSWERS.split(",")) {
+      const cut = entry.lastIndexOf("=");
+      if (key === entry.slice(0, cut)) return reply(Number(entry.slice(cut + 1)), { errorCode: "internal" });
     }
   }
   if (key === "GET /health") {
@@ -3787,6 +3797,25 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(result.stderr).not.toContain("not running verify");
       expect(result.stderr).not.toContain(NOT_AMONG);
       expect(result.stdout).not.toContain("==> Verify");
+      expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    // #1493 B3: an old saved origin that is not canonical (a trailing slash) can never be verified, so with no token in hand
+    // the line says so instead of suggesting `npm run verify`, which would refuse it too. No stderr line: nothing is refused.
+    it("with no admin token and a saved origin that is not canonical: the problem line, not 'run npm run verify' or the skip line (#1493)", () => {
+      saveOrigin("https://x.example/");
+      setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain(PROBLEM_LINE("https://x.example/"));
+      expect(result.stdout).not.toContain("Run npm run verify");
+      expect(result.stdout).not.toContain("If https://x.example/ is right");
+      expect(result.stdout).not.toContain(SKIP_PREFIX);
+      expect(result.stdout).not.toContain("==> Verify");
+      expect(result.stderr).not.toContain("not running verify");
+      expect(result.stderr).not.toContain("deploy:");
       expect(requests().filter((request) => request.auth !== "")).toEqual([]);
     });
 
@@ -6396,6 +6425,33 @@ describe("verify retries only on auth-class failures (#221 item 5)", { timeout: 
       expect(matches(result.stdout, RETRY_LINE)).toHaveLength(1);
       expect(tokenPosts()).toBe(2);
       expect(result.stderr).toMatch(/deploy: deployed, but 1 verify check\(s\) failed; see above\./);
+    });
+  });
+
+  // #1493 B2: the blocked-actions check is an authFailure only when every non-blocked answer was 401. FAKE_FLAKY_AUTH makes
+  // the first blocked action answer 401 once; FAKE_ANSWERS makes the second answer 500 on every run, so run 1 holds a 401
+  // AND a real failure in one check.
+  describe("#1493 A2: a blocked-actions check that fails on a mix of answers is not retried", () => {
+    const FIRST = "POST /v1/actions/gmail.update_vacation_settings";
+    const SECOND = "POST /v1/actions/gmail.update_imap_settings";
+    const BLOCKED_FAIL = /^FAIL {2}the 5 blocked action\(s\) are refused by policy {2}\(/m;
+
+    it("one 401 and one 500 among the blocked actions: not retried, one token POST, run 1's summary is final", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_FLAKY_AUTH: `${FIRST}:1`, FAKE_ANSWERS: `${SECOND}=500` });
+
+      expectNoRetry(result, 1);
+      expect(result.stdout).toMatch(BLOCKED_FAIL);
+      expect(tokenPosts()).toBe(1);
+    });
+
+    it("control: one 401 once, every other blocked action action_blocked: retried once, second run passes, exit 0", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_FLAKY_AUTH: `${FIRST}:1` });
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toMatch(BLOCKED_FAIL);
+      expect(matches(result.stdout, RETRY_LINE)).toHaveLength(1);
+      expect(result.stdout).toMatch(/^All \d+ checks passed\.$/m);
+      expect(tokenPosts()).toBe(2);
     });
   });
 
