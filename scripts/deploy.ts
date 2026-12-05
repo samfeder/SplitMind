@@ -1002,7 +1002,11 @@ async function main(): Promise<number> {
   const targets = lastRecord?.targets ?? [];
   const isTarget = targets.includes(state.origin);
   const cannotVerifyLine = `==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`;
-  const skippedLine = `==> Deployed, but verify did not run. If ${state.origin} is right (a custom domain routed in the dashboard), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
+  // The origin may not parse (the checks below refuse it); only a parsed http loopback host is "a local server".
+  const originUrl = URL.canParse(state.origin) ? new URL(state.origin) : undefined;
+  const isLoopbackHttp = originUrl?.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(originUrl.hostname);
+  const originNote = isLoopbackHttp ? "a local server" : "a custom domain routed in the dashboard";
+  const skippedLine = `==> Deployed, but verify did not run. If ${state.origin} is right (${originNote}), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
   if (!adminToken) {
     if (originProblem(state.origin, { loopbackHttp: true })) {
       console.log(cannotVerifyLine);

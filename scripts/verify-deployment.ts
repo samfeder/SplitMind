@@ -11,7 +11,7 @@
 // It needs the admin token to create one temporary runtime token, which it deletes before exiting. The admin token
 // comes from SPLITMIND_ADMIN_TOKEN, or a hidden prompt; it is never printed. The temporary token is granted every
 // proxy and every action, so any refusal below comes from the deployment's own policy, not from the token.
-import { existsSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
@@ -84,7 +84,7 @@ async function request(
   token?: string,
   body?: unknown,
 ): Promise<{ status: number; text: string; json: Envelope | undefined; headers: Headers }> {
-  const response = await fetch(`${origin}${path}`, {
+  const response = await fetch(new URL(path, origin), {
     method,
     headers: {
       ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -104,7 +104,7 @@ async function request(
 
 /** Calls an MCP tool with a runtime token and returns its structured result (the endpoint answers in SSE framing). */
 async function callTool(origin: string, token: string, name: string, args: unknown): Promise<{ status: number; result: Record<string, unknown> | undefined }> {
-  const response = await fetch(`${origin}/mcp`, {
+  const response = await fetch(new URL("/mcp", origin), {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`,
@@ -144,7 +144,7 @@ async function formPost(
   path: string,
   fields: Record<string, string>,
 ): Promise<{ status: number; json: Record<string, unknown> | undefined }> {
-  const response = await fetch(`${origin}${path}`, {
+  const response = await fetch(new URL(path, origin), {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(fields),
@@ -318,17 +318,15 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     if (blocked.length > 0) {
       const isBlocked = (result: { json?: { errorCode?: string } }) => result.json?.errorCode === "action_blocked";
       const codes: string[] = [];
-      const allBlocked: boolean[] = [];
       const notBlocked: number[] = [];
       for (const actionId of blocked) {
         const refused = await request(origin, "POST", `/v1/actions/${encodeURIComponent(actionId)}`, token, {});
         codes.push(`${actionId}=${describe(refused)}`);
-        allBlocked.push(isBlocked(refused));
         if (!isBlocked(refused)) notBlocked.push(refused.status);
       }
       check(
         `the ${blocked.length} blocked action(s) are refused by policy`,
-        allBlocked.every(Boolean),
+        notBlocked.length === 0,
         codes.join(", "),
         // An auth failure only when every answer that was not action_blocked was a 401; a mixed run is a plain failure.
         notBlocked.length > 0 && notBlocked.every((status) => status === 401) ? { status: 401, carried: "runtime" } : undefined,
@@ -474,10 +472,22 @@ function readState(path: string): SavedState | { unreadable: string } {
   return state;
 }
 
+/** No state file is undefined; lstat (not existsSync) so a dangling symlink is unreadable rather than missing. */
+function loadState(path: string): SavedState | { unreadable: string } | undefined {
+  try {
+    lstatSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return undefined;
+    return { unreadable: code ? `cannot be read (${code})` : "cannot be read" };
+  }
+  return readState(path);
+}
+
 async function main(): Promise<number> {
   const { values } = parseArgs({ options: { origin: { type: "string" }, "trust-origin": { type: "boolean" } } });
   const statePath = join(root, "splitmind.local.json");
-  const state = existsSync(statePath) ? readState(statePath) : undefined;
+  const state = loadState(statePath);
   const unreadable = state && "unreadable" in state ? state.unreadable : undefined;
   const savedState = state && !("unreadable" in state) ? state : undefined;
   const saved = savedState?.origin;

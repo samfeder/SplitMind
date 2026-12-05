@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -2499,6 +2499,185 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
       expect(result.stderr).toContain(NO_ORIGIN("not valid JSON"));
       expect(result.stderr).not.toContain("cannot be read");
       expect(recorded()).toEqual([]);
+    });
+  });
+
+  // #1501 (S1): a state file that is a dangling symlink exists as a link but cannot be read. existsSync follows the link and
+  // says "no file", which let --origin through with no check; it is unreadable (ENOENT) like any other file that cannot be
+  // read. A genuinely missing file is unchanged, and a symlink to a readable state file behaves as the file itself.
+  describe("#1501 A1: the state file is a dangling symlink", () => {
+    const STATE = () => join(dir, "splitmind.local.json");
+    const TARGET_NAME = "DANGLINGTARGETMARKER.json";
+    const dangle = () => symlinkSync(join(dir, TARGET_NAME), STATE());
+    const CANNOT = "cannot be read (ENOENT)";
+    /** The link's target is never printed. */
+    const noTarget = (result: { stdout: string; stderr: string }) => {
+      expect(result.stdout + result.stderr).not.toContain(TARGET_NAME);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    };
+
+    it("no --origin: exit 2 'is unreadable (cannot be read (ENOENT)); pass --origin ...', zero requests (#1501)", async () => {
+      dangle();
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(NO_ORIGIN(CANNOT));
+      expect(result.stderr).toContain(`is unreadable (${CANNOT}); pass --origin`);
+      expect(result.stderr).not.toContain("deploy first so splitmind.local.json has one");
+      expect(result.stdout).not.toContain("Verifying");
+      noCrash(result.stderr);
+      noTarget(result);
+      expect(recorded()).toEqual([]);
+    });
+
+    it("--origin, not interactive, no --trust-origin: exit 2 with the unreadable refusal naming ENOENT, and the server sees nothing (#1501)", async () => {
+      dangle();
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(UNREADABLE_REFUSAL(CANNOT, origin));
+      expect(result.stderr).not.toContain(DECLINED);
+      expect(result.stdout).not.toContain("Verifying");
+      noCrash(result.stderr);
+      noTarget(result);
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("--origin, not interactive, with no admin token set: still the origin refusal, not the token message (#1501)", async () => {
+      dangle();
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin], { token: null });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(UNREADABLE_REFUSAL(CANNOT, origin));
+      expect(result.stderr).not.toContain("set SPLITMIND_ADMIN_TOKEN");
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("--origin, interactive: the unreadable question is asked, and 'n' ends exit 2 with the decline line and zero requests (#1501)", async () => {
+      dangle();
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin], { input: "n\n" });
+
+      expect(result.stdout).toContain(UNREADABLE_QUESTION(origin));
+      expect(result.stderr).toContain(DECLINED);
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stdout).not.toContain("Verifying");
+      noTarget(result);
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("--origin, interactive: 'y' continues and the run goes ahead against the given origin (#1501)", async () => {
+      dangle();
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin], { input: "y\n" });
+
+      expect(result.stdout).toContain(UNREADABLE_QUESTION(origin));
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.status, result.stderr).toBe(0);
+      expect(deletedTokens).toEqual(["token-1"]);
+    });
+
+    it("--trust-origin: no question and the run goes ahead against the given origin (#1501)", async () => {
+      dangle();
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin, "--trust-origin"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain(`Verifying ${origin}`);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stderr).not.toContain("unreadable");
+      expect(result.stdout + result.stderr).not.toContain("[y/N]");
+      expect(deletedTokens).toEqual(["token-1"]);
+    });
+
+    it("control: a symlink to a valid state file whose saved origin equals --origin runs like the file itself (#1501)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      writeFileSync(join(dir, "real-state.json"), JSON.stringify({ workerName: "splitmind", origin }));
+      symlinkSync(join(dir, "real-state.json"), STATE());
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stderr).not.toContain("unreadable");
+      expect(result.stdout + result.stderr).not.toContain("[y/N]");
+      expect(deletedTokens).toEqual(["token-1"]);
+    });
+
+    it("control: a symlink to a valid state file with a different saved origin is a mismatch, like the file itself (#1501)", async () => {
+      writeFileSync(join(dir, "real-state.json"), JSON.stringify({ workerName: "splitmind", origin: "https://saved.example" }));
+      symlinkSync(join(dir, "real-state.json"), STATE());
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(
+        `verify: --origin ${origin} is not the origin saved by deploy (https://saved.example); pass --trust-origin to send the admin token there anyway`,
+      );
+      expect(result.stderr).not.toContain("unreadable");
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("control: a symlink to a valid state file and no --origin uses the saved origin (#1501)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+      writeFileSync(join(dir, "real-state.json"), JSON.stringify({ workerName: "splitmind", origin }));
+      symlinkSync(join(dir, "real-state.json"), STATE());
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain(`Verifying ${origin}`);
+      expect(result.stderr).not.toContain("unreadable");
+    });
+
+    it("control: a symlink to an unparseable file is 'not valid JSON', not 'cannot be read' (#1501)", async () => {
+      writeFileSync(join(dir, "real-state.json"), "{not json");
+      symlinkSync(join(dir, "real-state.json"), STATE());
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(NO_ORIGIN("not valid JSON"));
+      expect(result.stderr).not.toContain("cannot be read");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("control: no state file at all and no --origin is the unchanged 'deploy first' message (#1501)", async () => {
+      const result = await run([], { recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
+      expect(result.stderr).not.toContain("unreadable");
+      expect(recorded()).toEqual([]);
+    });
+
+    it("control: no state file at all with --origin runs unchanged, no question (#1501)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain("All 28 checks passed.");
+      expect(result.stderr).not.toContain("unreadable");
+      expect(result.stdout + result.stderr).not.toContain("[y/N]");
+    });
+
+    it("control: no state file at all, interactive, asks nothing (#1501)", async () => {
+      const origin = await startWorker({ proxyOpen: false });
+
+      const result = await run(["--origin", origin], { input: "n\n" });
+
+      expect(result.stdout).not.toContain("[y/N]");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
     });
   });
 
