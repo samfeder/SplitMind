@@ -3731,3 +3731,384 @@ describe("loadState reads deploy's state file and says why it cannot (#1506 T1)"
     expect(loadState(path)).toEqual({ unreadable: "not a JSON object" });
   });
 });
+
+// #1513: a request that carries a token never follows a redirect. request() and callTool() pass redirect: "manual", so a 3xx
+// comes back as it is (its status, no json) and its Location is never requested; describe() names the 3xx; every check that
+// consumed a 3xx fails (including "an allowlisted action is not refused by policy", which used to pass on any non-401).
+describe("a token-bearing fetch never follows a redirect (#1513)", () => {
+  type Seen = { method: string; url: string; authorization: string | undefined; body: string };
+  type Result = { status: number; json?: unknown; result?: unknown; text?: string };
+  type RequestFn = (origin: string, method: string, path: string, token?: string, body?: unknown) => Promise<Result>;
+  type CallToolFn = (origin: string, token: string, name: string, args: unknown) => Promise<Result>;
+  const TOKEN = "SECRET-TOKEN-1513-abcdef";
+  const REDIRECTED = "redirect, not followed";
+  const servers: Server[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await Promise.all(servers.splice(0).map((each) => new Promise((done) => each.close(done))));
+  });
+
+  /** A counting server: records every request it gets and answers with `answer`. */
+  async function listen(seen: Seen[], answer: (response: ServerResponse) => void): Promise<string> {
+    const each = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        seen.push({ method: req.method ?? "", url: req.url ?? "", authorization: req.headers.authorization, body });
+        answer(res);
+      });
+    });
+    servers.push(each);
+    await new Promise<void>((done) => each.listen(0, "127.0.0.1", done));
+    return `http://127.0.0.1:${(each.address() as AddressInfo).port}`;
+  }
+
+  /** Server B answers 200 to anything; server A answers `status` with Location: <B>/x. Returns both origins and what each saw. */
+  async function pair(status: number) {
+    const atA: Seen[] = [];
+    const atB: Seen[] = [];
+    const b = await listen(atB, (res) => res.writeHead(200, { "content-type": "application/json" }).end('{"followed":true}'));
+    const a = await listen(atA, (res) => res.writeHead(status, { location: `${b}/x` }).end());
+    return { a, b, atA, atB };
+  }
+
+  const STATUSES = [301, 302, 303, 307, 308];
+
+  describe("request() (A1)", () => {
+    for (const status of STATUSES) {
+      it(`POST with a JSON body and a bearer token answered ${status}: returns ${status} with no json, A sees 1 request, B sees 0 (#1513)`, async () => {
+        const request = exported<RequestFn>("request");
+        const { a, atA, atB } = await pair(status);
+
+        const result = await request(a, "POST", "/api/runtime-tokens", TOKEN, { name: "n" });
+
+        expect(result.status).toBe(status);
+        expect(result.json).toBeUndefined();
+        expect(atA).toEqual([{ method: "POST", url: "/api/runtime-tokens", authorization: `Bearer ${TOKEN}`, body: '{"name":"n"}' }]);
+        expect(atB).toEqual([]);
+      });
+    }
+
+    it("GET with a bearer token answered 307: returns 307, A sees 1 request, B sees 0 (#1513)", async () => {
+      const request = exported<RequestFn>("request");
+      const { a, atA, atB } = await pair(307);
+
+      const result = await request(a, "GET", "/api/connections", TOKEN);
+
+      expect(result.status).toBe(307);
+      expect(atA).toHaveLength(1);
+      expect(atB).toEqual([]);
+    });
+
+    it("DELETE with a bearer token answered 308: returns 308, B sees 0 (#1513)", async () => {
+      const request = exported<RequestFn>("request");
+      const { a, atA, atB } = await pair(308);
+
+      const result = await request(a, "DELETE", "/api/runtime-tokens/token-1", TOKEN);
+
+      expect(result.status).toBe(308);
+      expect(atA).toEqual([{ method: "DELETE", url: "/api/runtime-tokens/token-1", authorization: `Bearer ${TOKEN}`, body: "" }]);
+      expect(atB).toEqual([]);
+    });
+
+    it("an unauthenticated request is not followed either (#1513)", async () => {
+      const request = exported<RequestFn>("request");
+      const { a, atB } = await pair(302);
+
+      const result = await request(a, "GET", "/health");
+
+      expect(result.status).toBe(302);
+      expect(atB).toEqual([]);
+    });
+
+    it("control: a same-origin 200 still returns its status, text and json (#1513)", async () => {
+      const request = exported<RequestFn>("request");
+      const seen: Seen[] = [];
+      const origin = await listen(seen, (res) => res.writeHead(200, { "content-type": "application/json" }).end('{"success":true}'));
+
+      const result = await request(origin, "GET", "/health", TOKEN);
+
+      expect(result.status).toBe(200);
+      expect(result.json).toEqual({ success: true });
+      expect(seen).toHaveLength(1);
+    });
+  });
+
+  describe("callTool() (A1)", () => {
+    for (const status of STATUSES) {
+      it(`an MCP write answered ${status}: returns ${status} with no result, A sees 1 request with the token, B sees 0 (#1513)`, async () => {
+        const callTool = exported<CallToolFn>("callTool");
+        const { a, atA, atB } = await pair(status);
+
+        const result = await callTool(a, TOKEN, "execute_action", { actionId: "notion.create_page", input: {} });
+
+        expect(result.status).toBe(status);
+        expect(result.result).toBeUndefined();
+        expect(atA).toHaveLength(1);
+        expect(atA[0]).toMatchObject({ method: "POST", url: "/mcp", authorization: `Bearer ${TOKEN}` });
+        expect(JSON.parse(atA[0]!.body)).toMatchObject({ method: "tools/call", params: { name: "execute_action" } });
+        expect(atB).toEqual([]);
+      });
+    }
+
+    it("control: a same-origin SSE answer still returns its structured result (#1513)", async () => {
+      const callTool = exported<CallToolFn>("callTool");
+      const seen: Seen[] = [];
+      const message = { result: { structuredContent: { ok: false, error: { code: "connection_required" } } }, jsonrpc: "2.0", id: 1 };
+      const origin = await listen(seen, (res) =>
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(`event: message\ndata: ${JSON.stringify(message)}\n\n`),
+      );
+
+      const result = await callTool(origin, TOKEN, "execute_action", {});
+
+      expect(result.status).toBe(200);
+      expect(result.result).toEqual({ ok: false, error: { code: "connection_required" } });
+    });
+  });
+
+  // R2/R3/R4 on their own: the 3xx is handed to verify() as it is (a Response nobody followed), so only the checks decide.
+  describe("each check that consumes a 3xx fails and names it (R2, R3, R4)", () => {
+    type Who = "none" | "admin" | "runtime";
+    type Req = { method: string; path: string; who: Who };
+    const CREATE = "create a temporary runtime token (admin token accepted)";
+    const DELETED = "temporary runtime token deleted";
+    const NOTION = { service: "notion", connectionName: "notion_a", default: false, profile: { accountId: "bot-A" } };
+
+    /** verify() against the stand-in Worker, answering a 3xx (no Location, no body) to the requests `redirected` names. */
+    async function checksWith(redirected: (request: Req) => number | undefined, connections: object[] = []) {
+      vi.restoreAllMocks();
+      const origin = await startWorker({ proxyOpen: false, connections: connections as never });
+      const real = globalThis.fetch;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const header = new Headers(init?.headers).get("authorization");
+        const who: Who = header === `Bearer ${ADMIN}` ? "admin" : header === `Bearer ${RUNTIME}` ? "runtime" : "none";
+        const url = new URL(String(input instanceof Request ? input.url : input));
+        const status = redirected({ method: init?.method ?? "GET", path: url.pathname, who });
+        if (status === undefined) return real(input, init);
+        return new Response(null, { status });
+      });
+      return verifyDeployment(origin, ADMIN);
+    }
+
+    const failed = (checks: Awaited<ReturnType<typeof checksWith>>) => checks.filter((check) => !check.ok);
+    const flag = (check: object) => (check as { authFailure?: true }).authFailure;
+
+    for (const status of [300, 301, 302, 303, 304, 307, 308, 399]) {
+      it(`${status} on the allowlisted action fails "an allowlisted action is not refused by policy" with '${status} ${REDIRECTED}', unmarked (#1513 R3)`, async () => {
+        const checks = await checksWith((request) => (request.who === "runtime" && request.path === "/v1/actions/notion.search" ? status : undefined));
+
+        const bad = failed(checks);
+        expect(bad.map((check) => check.name)).toEqual(["an allowlisted action is not refused by policy"]);
+        expect(bad[0]!.detail).toBe(`${status} ${REDIRECTED}`);
+        expect(flag(bad[0]!)).toBeUndefined();
+      });
+    }
+
+    it("control: 400 invalid_input (the answer a Worker really gives) still passes the allowlisted check (#1513 R3)", async () => {
+      const checks = await checksWith(() => undefined);
+
+      expect(failed(checks)).toEqual([]);
+      expect(checks.find((check) => check.name === "an allowlisted action is not refused by policy")?.detail).toBe("400 invalid_input");
+    });
+
+    it("a 500 on the allowlisted action is not worded as a redirect (#1513 R2)", async () => {
+      vi.restoreAllMocks();
+      const origin = await startWorker({ proxyOpen: false });
+      const real = globalThis.fetch;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = new URL(String(input instanceof Request ? input.url : input));
+        if (url.pathname !== "/v1/actions/notion.search") return real(input, init);
+        return new Response(JSON.stringify({ errorCode: "boom" }), { status: 500, headers: { "content-type": "application/json" } });
+      });
+
+      const checks = await verifyDeployment(origin, ADMIN);
+
+      expect(checks.find((check) => check.name === "an allowlisted action is not refused by policy")?.detail).toBe("500 boom");
+    });
+
+    const SINGLE: [string, (request: Req) => boolean, string | RegExp][] = [
+      ["the providers list", (r) => r.who === "runtime" && r.path === "/v1/providers", /^only .* are offered$/],
+      ["a raw slack proxy", (r) => r.who === "runtime" && r.path === "/v1/proxy/slack", "raw slack proxy is blocked by deployment policy"],
+      ["the out-of-allowlist action", (r) => r.who === "runtime" && r.path === "/v1/actions/github.get_current_user", "an action outside the allowlist is refused"],
+      ["a blocked action", (r) => r.who === "runtime" && r.path === "/v1/actions/gmail.stop_watch", /^the \d+ blocked action\(s\) are refused by policy$/],
+      ["the temporary-token DELETE in finally (R4)", (r) => r.who === "admin" && r.method === "DELETE", DELETED],
+      ["the admin create", (r) => r.who === "admin" && r.method === "POST" && r.path === "/api/runtime-tokens", CREATE],
+    ];
+
+    for (const [label, matches, name] of SINGLE) {
+      it(`307 on ${label} fails exactly that check with '307 ${REDIRECTED}' in its detail and no authFailure (#1513 R2)`, async () => {
+        const checks = await checksWith((request) => (matches(request) ? 307 : undefined));
+
+        const bad = failed(checks);
+        expect(bad).toHaveLength(1);
+        expect(typeof name === "string" ? bad[0]!.name === name : name.test(bad[0]!.name), bad[0]!.name).toBe(true);
+        expect(bad[0]!.detail).toContain(`307 ${REDIRECTED}`);
+        expect(flag(bad[0]!)).toBeUndefined();
+      });
+    }
+
+    it("307 on GET /api/connections fails every 'no default <service> connection' check, naming 307, unmarked (#1513 R3)", async () => {
+      const checks = await checksWith((request) => (request.who === "admin" && request.path === "/api/connections" ? 307 : undefined));
+
+      const bad = failed(checks);
+      expect(bad.length).toBeGreaterThan(0);
+      for (const check of bad) {
+        expect(check.name).toMatch(/^no default \w+ connection$/);
+        expect(check.detail).toMatch(/^307 /); // this check words its own detail, not describe()
+        expect(flag(check)).toBeUndefined();
+      }
+    });
+
+    it("307 on the MCP write fails the unnamed and the named notion write checks, unmarked (#1513 R3)", async () => {
+      const checks = await checksWith((request) => (request.who === "runtime" && request.path === "/mcp" ? 307 : undefined), [NOTION]);
+
+      expect(failed(checks).map((check) => check.name)).toEqual([
+        "unnamed notion write is refused (MCP execute_action, no connectionName)",
+        'notion write to connectionName "default" is refused',
+      ]);
+      for (const check of failed(checks)) expect(flag(check)).toBeUndefined();
+    });
+  });
+
+  // A2: verify() end to end, the redirect really issued by a server and really offered to fetch. The stand-in Worker answers
+  // everything else; a request the test names is sent to server A instead (same method, headers, body and fetch options as
+  // verify() gave them), and A answers 307 with Location: <server B>/x. B sees every request that was followed.
+  describe("verify() end to end against redirecting endpoints (A2)", () => {
+    type Who = "none" | "admin" | "runtime";
+    type Req = { method: string; path: string; who: Who };
+    const CREATE = "create a temporary runtime token (admin token accepted)";
+    const DELETED = "temporary runtime token deleted";
+    const INSIDE = "an allowlisted action is not refused by policy";
+    const NOTION = { service: "notion", connectionName: "notion_a", default: false, profile: { accountId: "bot-A" } };
+    // Written out: the checks that carry no token and so are not affected by any redirect (the first ten, in order).
+    const ANONYMOUS = [
+      'GET /health returns {"ok":true}',
+      "the account setup page is served at /setup/",
+      "the setup page has a strict Content-Security-Policy",
+      "the privacy policy is served at /privacy/",
+      "OAuth discovery names this origin as issuer",
+      "a client with a non-Claude redirect URI can't register",
+      "the token endpoint refuses a client assertion",
+      "the token endpoint reaches the OAuth library for an unknown client",
+      "an authorize request for an unknown client is a local error page, not a redirect or a consent page",
+      "POST /mcp without a token is refused",
+    ];
+
+    async function run(redirected: (request: Req) => boolean, connections: object[] = []) {
+      vi.restoreAllMocks();
+      const atA: Seen[] = [];
+      const atB: Seen[] = [];
+      const b = await listen(atB, (res) => res.writeHead(200, { "content-type": "application/json" }).end('{"followed":true}'));
+      const a = await listen(atA, (res) => res.writeHead(307, { location: `${b}/x` }).end());
+      const origin = await startWorker({ proxyOpen: false, connections: connections as never });
+      const real = globalThis.fetch;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const header = new Headers(init?.headers).get("authorization");
+        const who: Who = header === `Bearer ${ADMIN}` ? "admin" : header === `Bearer ${RUNTIME}` ? "runtime" : "none";
+        const url = new URL(String(input instanceof Request ? input.url : input));
+        if (!redirected({ method: init?.method ?? "GET", path: url.pathname, who })) return real(input, init);
+        return real(`${a}${url.pathname}${url.search}`, init);
+      });
+      const checks = await verifyDeployment(origin, ADMIN);
+      return { checks, atA, atB };
+    }
+
+    const flag = (check: object) => (check as { authFailure?: true }).authFailure;
+    const noToken = (value: unknown) => {
+      const text = JSON.stringify(value);
+      expect(text).not.toContain(ADMIN);
+      expect(text).not.toContain(RUNTIME);
+    };
+
+    it("the admin create answers 307: B sees 0 requests; only the create check fails, naming 307, unmarked; no token in the output (#1513)", async () => {
+      const { checks, atA, atB } = await run((request) => request.who === "admin" && request.method === "POST" && request.path === "/api/runtime-tokens");
+
+      expect(atB).toEqual([]);
+      expect(atA).toHaveLength(1);
+      expect(checks.map((check) => check.name)).toEqual([...ANONYMOUS, CREATE]);
+      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual([CREATE]);
+      expect(checks.at(-1)!.detail).toBe(`307 ${REDIRECTED}`);
+      for (const check of checks) expect(flag(check), check.name).toBeUndefined();
+      noToken(checks);
+    });
+
+    it("every token-bearing endpoint after the create answers 307: B sees 0 requests; every token-bearing check fails (#1513)", async () => {
+      const { checks, atB } = await run((request) => request.who !== "none" && !(request.method === "POST" && request.path === "/api/runtime-tokens"));
+
+      expect(atB).toEqual([]);
+      expect(checks).toHaveLength(28);
+      // The anonymous checks pass (a successful create adds no check of its own); every other check carried a token and fails.
+      expect(checks.filter((check) => check.ok).map((check) => check.name)).toEqual(ANONYMOUS);
+      expect(checks.filter((check) => !check.ok)).toHaveLength(18);
+      expect(checks.find((check) => check.name === INSIDE)?.ok).toBe(false);
+      expect(checks.find((check) => check.name === DELETED)?.ok).toBe(false);
+      for (const check of checks.filter((each) => !each.ok)) {
+        // "no default <service> connection" words its own detail; every other check prints describe().
+        if (!check.name.startsWith("no default ")) expect(check.detail, check.name).toContain(`307 ${REDIRECTED}`);
+        else expect(check.detail, check.name).toMatch(/^307 /);
+        expect(flag(check), check.name).toBeUndefined();
+      }
+    });
+
+    it("every token-bearing endpoint including the create answers 307 (the whole run): B sees 0 requests, nothing marked, no token in the output (#1513)", async () => {
+      const { checks, atA, atB } = await run((request) => request.who !== "none");
+
+      expect(atB).toEqual([]);
+      expect(atA).toHaveLength(1);
+      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual([CREATE]);
+      for (const check of checks) expect(flag(check), check.name).toBeUndefined();
+      noToken(checks);
+    });
+
+    it("the allowlisted-action check fails on its own 307 while B sees 0 requests (#1513)", async () => {
+      const { checks, atB } = await run((request) => request.who === "runtime" && request.path === "/v1/actions/notion.search");
+
+      expect(atB).toEqual([]);
+      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual([INSIDE]);
+      expect(checks.find((check) => check.name === INSIDE)?.detail).toBe(`307 ${REDIRECTED}`);
+    });
+
+    it("the temporary-token DELETE answers 307: B sees 0 requests and the delete check fails naming 307 (#1513 R4)", async () => {
+      const { checks, atA, atB } = await run((request) => request.who === "admin" && request.method === "DELETE");
+
+      expect(atB).toEqual([]);
+      expect(atA).toEqual([{ method: "DELETE", url: "/api/runtime-tokens/token-1", authorization: `Bearer ${ADMIN}`, body: "" }]);
+      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual([DELETED]);
+      expect(checks.find((check) => check.name === DELETED)?.detail).toBe(`307 ${REDIRECTED}`);
+      expect(flag(checks.find((check) => check.name === DELETED)!)).toBeUndefined();
+    });
+
+    it("the MCP write endpoint answers 307 (a notion connection exists): B sees 0 requests; both write checks fail, unmarked (#1513)", async () => {
+      const { checks, atA, atB } = await run((request) => request.who === "runtime" && request.path === "/mcp", [NOTION]);
+
+      expect(atB).toEqual([]);
+      expect(atA).toHaveLength(2);
+      for (const seen of atA) expect(seen.authorization).toBe(`Bearer ${RUNTIME}`);
+      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual([
+        "unnamed notion write is refused (MCP execute_action, no connectionName)",
+        'notion write to connectionName "default" is refused',
+      ]);
+      for (const check of checks) expect(flag(check), check.name).toBeUndefined();
+      noToken(checks);
+    });
+
+    it("control: with nothing redirected every check passes and A and B see nothing (#1513)", async () => {
+      const { checks, atA, atB } = await run(() => false);
+
+      expect(checks.filter((check) => !check.ok)).toEqual([]);
+      expect(atA).toEqual([]);
+      expect(atB).toEqual([]);
+    });
+  });
+
+  it("request() and callTool() each pass redirect: \"manual\" and callTool is a named export (#1513)", () => {
+    const source = readFileSync(join(import.meta.dirname, "..", "scripts", "verify-deployment.ts"), "utf8");
+    const request = source.slice(source.indexOf("export async function request("), source.indexOf("async function callTool("));
+    const callTool = source.slice(source.indexOf("async function callTool("), source.indexOf("function toolError("));
+
+    expect(request).toContain('redirect: "manual"');
+    expect(callTool).toContain('redirect: "manual"');
+    expect(source).toContain("export async function callTool(");
+  });
+});
