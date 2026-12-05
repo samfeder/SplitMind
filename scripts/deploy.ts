@@ -231,7 +231,6 @@ function ensureLoggedIn(): void {
 const MIN_SECRET_PREFIX = 4;
 const MIN_SECRET_RUN = 8;
 const MAX_FORWARDED_STDERR = 64 * 1024;
-const TRAILING_NOISE = /(?:\s|\x1b\[[0-9;]*m)*$/;
 
 /** How a finished process failed: `signal SIGKILL` when a signal ended it, otherwise `exit N`. */
 function failure(result: { status: number | null; signal?: NodeJS.Signals | null }): string {
@@ -251,13 +250,34 @@ function longestRunAt(text: string, at: number, forms: string[]): number {
   return best;
 }
 
+/** Index where trailing whitespace and ANSI CSI sequences (ESC [ params letter) begin; one linear scan from the end. */
+function endOfContent(text: string): number {
+  let end = text.length;
+  for (;;) {
+    if (end > 0 && /\s/.test(text[end - 1]!)) {
+      end--;
+      continue;
+    }
+    const letter = end > 0 ? text[end - 1]! : "";
+    if (/[A-Za-z]/.test(letter)) {
+      let start = end - 2;
+      while (start >= 0 && /[0-9;?]/.test(text[start]!)) start--;
+      if (start >= 1 && text[start] === "[" && text[start - 1] === "\x1b") {
+        end = start - 1;
+        continue;
+      }
+    }
+    return end;
+  }
+}
+
 /**
  * Replaces, with one [redacted] per maximal stretch: full copies of the secret (also JSON-escaped), any run of
  * MIN_SECRET_RUN or more characters that is part of it, a cut-off start of it at the very end of the output (even
  * followed by whitespace or ANSI colour resets), and a copy split across lines. Matching runs on the output with
  * line breaks removed; an index map takes each match back to the original text, line breaks inside it included.
  */
-function redact(output: string | null | undefined, secret: string | undefined): string {
+export function redact(output: string | null | undefined, secret: string | undefined): string {
   const text = output ?? "";
   if (!secret) return text;
   const escaped = JSON.stringify(secret).slice(1, -1);
@@ -285,7 +305,7 @@ function redact(output: string | null | undefined, secret: string | undefined): 
       at++;
     }
   }
-  const body = flat.slice(0, flat.search(TRAILING_NOISE));
+  const body = flat.slice(0, endOfContent(flat));
   prefix: for (const form of forms) {
     for (let length = Math.min(form.length - 1, body.length); length >= MIN_SECRET_PREFIX; length--) {
       if (body.endsWith(form.slice(0, length))) {
