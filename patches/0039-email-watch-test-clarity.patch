@@ -1,0 +1,46 @@
+SplitMind patch 0039 for OpenConnector v1.9.2. Apply after 0038.
+Upstream issue: not filed yet. Tests only: clarity fixes in the #201 email-watch tests (#217).
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sam Feder <noreply@splitmind.invalid>
+Date: Sat, 5 Dec 2026 11:05:50 -0300
+Subject: [PATCH] test(email-watch): clarity fixes in the #201 tests (#217)
+
+---
+ src/server/email-watch/watcher.test.ts | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
+index a4d130c5..47b9468f 100644
+--- a/src/server/email-watch/watcher.test.ts
++++ b/src/server/email-watch/watcher.test.ts
+@@ -4608,6 +4608,8 @@ class RecordPagesMailbox extends FakeMailbox {
+       messages: ids.map((id) => ({ id, threadId: `t-${id}` })),
+       messagesAdded: ids.map((id) => ({ message: { id, threadId: `t-${id}`, labelIds: this.labels[id] ?? ["INBOX", "UNREAD"] } })),
+     }));
++    // The fake's page token is positional (`r<offset>`). Real Gmail tokens are opaque, so a shift caused by removing
++    // an earlier record between list calls is a test-fake artifact, not a watcher bug.
+     if (offset + size < this.records.length) body.nextPageToken = `r${offset + size}`;
+     return Response.json(body);
+   }
+@@ -4985,7 +4987,7 @@ describe("test gaps left by patches 0035 to 0037 (#201)", () => {
+ 
+         const calls = await invoke(r);
+ 
+-        expect(4 * 9 + 4).toBe(40);
++        // 4 * 9 + 4 = 40: nine records of four ids, plus four more.
+         expect(charged(calls.filter((call) => names.indexOf(String(call.connectionName)) < 9))).toBe(36);
+         expect(actionsFor(calls, "n10")).toEqual([LIST]);
+         expect(await cursorOf(r, "n10")).toMatchObject({
+@@ -5071,7 +5073,7 @@ describe("test gaps left by patches 0035 to 0037 (#201)", () => {
+      */
+     const ways: [string, (mailbox: RecordPagesMailbox, ids: string[]) => void, number][] = [
+       [
+-        "the done message is on it but now labelled SPAM",
++        "the done message is on it, now labelled SPAM, and the first record is also removed (so the re-list is not a prefix)",
+         (mailbox, ids) => {
+           mailbox.records = mailbox.records.slice(1);
+           mailbox.labels[ids[12]!] = ["SPAM"];
+-- 
+2.34.1
+
