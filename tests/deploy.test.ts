@@ -1893,12 +1893,15 @@ const INTERACTIVE = { SPLITMIND_TEST_INTERACTIVE: "1" };
 // FAKE_FLAKY_AUTH="<METHOD> <path>:<n>" answers the first n requests to that endpoint 401 unauthorized, as a secret that has
 // not propagated yet would, and then answers normally (the counter lives in the deploy process, so it spans both verify runs).
 // FAKE_DELETE_FAILS=1 answers every DELETE of a runtime token 500, so verify's "temporary runtime token deleted" check fails.
+// FAKE_THROW_ON_SECOND_RUN=1 makes the second POST /api/runtime-tokens (the second verify run's first authenticated request)
+// throw, with its Authorization header in the message, as a dropped connection would (#221).
 // Every logged line also carries ts (Date.now()).
 const FAKE_WORKER_STUB = `import { appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 const OFFERED = ["cloudflare_dns", "cloudflare_worker", "gmail", "mail_watch", "netlify", "notion", "slack"];
 const RUNTIME = "fake-runtime-token";
 let flakySeen = 0;
+let tokenPosts = 0;
 const reply = (status, body, headers = {}) =>
   new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 globalThis.fetch = async (input, init = {}) => {
@@ -1913,6 +1916,9 @@ globalThis.fetch = async (input, init = {}) => {
   // FAKE_VERIFY_THROW=1: a request that carries a credential fails the way fetch does, with the header in the message.
   if (process.env.FAKE_VERIFY_THROW === "1" && auth) throw new TypeError("fetch failed while sending " + auth);
   const key = method + " " + url.pathname;
+  if (process.env.FAKE_THROW_ON_SECOND_RUN === "1" && key === "POST /api/runtime-tokens" && ++tokenPosts >= 2) {
+    throw new TypeError("fetch failed while sending " + auth);
+  }
   if (process.env.FAKE_FLAKY_AUTH) {
     const cut = process.env.FAKE_FLAKY_AUTH.lastIndexOf(":");
     if (key === process.env.FAKE_FLAKY_AUTH.slice(0, cut) && flakySeen++ < Number(process.env.FAKE_FLAKY_AUTH.slice(cut + 1))) {
@@ -4607,11 +4613,34 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
       expect(requests().filter((request) => request.auth !== "")).toHaveLength(1);
     });
 
-    it("npm run verify (scripts/verify-deployment.ts) never retries", () => {
-      const source = readFileSync(join(repo, "scripts/verify-deployment.ts"), "utf8");
+    it("npm run verify never retries: a failing first admin request gives exit 1 and exactly one verify run", () => {
+      // The checkout has no package.json of its own; give it the real one so `npm run verify` is the real script.
+      copyFileSync(join(repo, "package.json"), join(checkout, "package.json"));
+      const { NODE_OPTIONS: _o, SPLITMIND_ADMIN_TOKEN: _a, ...outer } = process.env;
+      const result = spawnSync("npm", ["run", "--silent", "verify", "--", "--origin", "https://splitmind.fake-subdomain.workers.dev", "--trust-origin"], {
+        cwd: checkout,
+        encoding: "utf8",
+        env: {
+          ...outer,
+          PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+          NODE_OPTIONS: `--import=${stub}`,
+          FAKE_VERIFY_LOG: verifyLog,
+          // The first admin-token request (verify's POST of the temporary runtime token) fails, as an unpropagated secret would.
+          FAKE_FLAKY_AUTH: "POST /api/runtime-tokens:1",
+          SPLITMIND_VERIFY_RETRY_MS: "0",
+          SPLITMIND_ADMIN_TOKEN: adminToken,
+        },
+      });
 
-      expect(source).not.toContain("retrying once");
-      expect(source).not.toContain("SPLITMIND_VERIFY_RETRY_MS");
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout).toMatch(/^FAIL {2}create a temporary runtime token/m);
+      expect(result.stdout).toMatch(/^\d+ of \d+ checks failed\.$/m);
+      expect(result.stdout + result.stderr).not.toContain("retrying once");
+      expect(result.stdout + result.stderr).not.toContain("second run");
+      expect(result.stdout + result.stderr).not.toContain("first run");
+      // One run: one POST of the temporary runtime token (a retry would make a second one).
+      expect(requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens")).toHaveLength(1);
+      expect(result.stdout + result.stderr).not.toContain(adminToken);
     });
   });
 
@@ -5796,6 +5825,176 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
       expect(result.stdout).toContain("==> Verify");
       expect(result.stderr).not.toContain("not running verify");
       expect(requests().some((request) => request.method === "POST" && request.path === "/api/runtime-tokens" && request.host === "b.example:8443")).toBe(true);
+    });
+  });
+});
+
+describe("verify retry output and coverage (#221)", { timeout: 60_000 }, () => {
+  const RETRY_LINE = /^ {4}(\d+) check\(s\) failed right after setting secrets; retrying once in \S+s in case they are still propagating$/m;
+  const PROVIDERS = "GET /v1/providers";
+  const flaky = (times: number) => ({ FAKE_FLAKY_AUTH: `${PROVIDERS}:${times}` });
+  const FAST = { SPLITMIND_VERIFY_RETRY_MS: "0" };
+  const FIRST_RUN_SUMMARY = /^(\d+) of (\d+) checks failed on the first run\.$/m;
+
+  let stub: string;
+  let verifyLog: string;
+  beforeEach(() => {
+    stub = join(dir, "worker-stub.mjs");
+    verifyLog = join(dir, "verify-requests.ndjson");
+    writeFileSync(stub, FAKE_WORKER_STUB);
+  });
+
+  function run(env: NodeJS.ProcessEnv = {}, ...args: string[]) {
+    return deployWith({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
+  }
+
+  function requests(): { method: string; path: string; auth: string }[] {
+    return existsSync(verifyLog)
+      ? readFileSync(verifyLog, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { method: string; path: string; auth: string })
+      : [];
+  }
+  const tokenPosts = () => requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens").length;
+  const count = (text: string, needle: string) => text.split(needle).length - 1;
+  const storedAdminToken = () => readAccount().secretValues.OOMOL_CONNECT_ADMIN_TOKEN!.replace(/\n$/, "");
+
+  describe("A1: retry path output order", () => {
+    it("run 1 lines, `X of Y checks failed on the first run.`, the retry line, `==> Verify (second run)`, run 2 lines, run 2 summary", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      const out = result.stdout;
+      const total = Number(out.match(/^All (\d+) checks passed\.$/m)?.[1]);
+      expect(total, `run 2's summary in:\n${out}`).toBeGreaterThanOrEqual(20);
+
+      // Non-blank lines of the verify section, in order, compared against the literal expected shape.
+      const section = out.slice(out.indexOf("==> Verify\n"), out.indexOf("==> Deployed."));
+      const lines = section.split("\n").filter((line) => line.trim() !== "");
+      const kinds = lines.map((line) => {
+        if (line === "==> Verify") return "H1";
+        if (line === "==> Verify (second run)") return "H2";
+        if (/^FAIL {2}/.test(line)) return "FAIL";
+        if (/^PASS {2}/.test(line)) return "PASS";
+        if (FIRST_RUN_SUMMARY.test(line)) return "S1";
+        if (RETRY_LINE.test(line)) return "RETRY";
+        if (/^All \d+ checks passed\.$/.test(line)) return "S2";
+        return `OTHER(${line})`;
+      });
+      expect(kinds.length, `verify section:\n${section}`).toBe(1 + total + 1 + 1 + 1 + total + 1);
+      expect(kinds.slice(0, 1)).toEqual(["H1"]);
+      const firstRun = kinds.slice(1, 1 + total);
+      expect(firstRun.every((kind) => kind === "PASS" || kind === "FAIL"), `run 1 lines:\n${section}`).toBe(true);
+      expect(firstRun.filter((kind) => kind === "FAIL")).toHaveLength(1);
+      expect(kinds.slice(1 + total)).toEqual(["S1", "RETRY", "H2", ...Array.from({ length: total }, () => "PASS"), "S2"]);
+
+      expect(out).toContain(`1 of ${total} checks failed on the first run.`);
+      expect(count(out, "checks failed on the first run.")).toBe(1);
+      expect(count(out, "==> Verify (second run)")).toBe(1);
+      expect(out.indexOf("==> Deployed.")).toBeGreaterThan(out.indexOf("All "));
+    });
+
+    it("run 2 failing too: the first-run summary and the second-run header still appear, then run 2's summary, exit 1", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(99) });
+
+      expect(result.status).toBe(1);
+      const out = result.stdout;
+      const total = Number(out.match(/^1 of (\d+) checks failed\.$/m)?.[1]);
+      expect(total, `run 2's summary in:\n${out}`).toBeGreaterThanOrEqual(20);
+      const at = (needle: string | RegExp) => (typeof needle === "string" ? out.indexOf(needle) : out.search(needle));
+      const order = [
+        at("==> Verify\n"),
+        at(`1 of ${total} checks failed on the first run.\n`),
+        at(RETRY_LINE),
+        at("==> Verify (second run)\n"),
+        at(new RegExp(`^1 of ${total} checks failed\\.$`, "m")),
+      ];
+      expect(order.every((index) => index >= 0), `positions ${order.join(",")} in:\n${out}`).toBe(true);
+      expect([...order].sort((a, b) => a - b)).toEqual(order);
+      expect(tokenPosts()).toBe(2);
+    });
+
+    it("the new lines never carry the admin token", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      const token = storedAdminToken();
+      expect(count(result.stdout, token)).toBe(1);
+      expect(result.stdout.indexOf(token)).toBeLessThan(result.stdout.indexOf("==> Verify\n"));
+      expect(result.stderr).not.toContain(token);
+    });
+  });
+
+  describe("A2: the no-retry paths have neither new line", () => {
+    const expectNeither = (result: { stdout: string; stderr: string }) => {
+      expect(result.stdout + result.stderr).not.toContain("first run");
+      expect(result.stdout + result.stderr).not.toContain("(second run)");
+      expect(result.stdout).not.toMatch(RETRY_LINE);
+    };
+
+    it("all checks pass the first time", () => {
+      const result = run({ ...INTERACTIVE, ...FAST });
+
+      expect(result.status, result.stderr).toBe(0);
+      expectNeither(result);
+      expect(tokenPosts()).toBe(1);
+    });
+
+    it("secrets already set (nothing put this run) and a failing check: one run, one summary", () => {
+      setAccount({
+        ...readAccount(),
+        secrets: ["OOMOL_CONNECT_ADMIN_TOKEN", "OOMOL_CONNECT_ENCRYPTION_KEY"],
+        secretValues: { OOMOL_CONNECT_ADMIN_TOKEN: adminToken, OOMOL_CONNECT_ENCRYPTION_KEY: encryptionKey },
+      });
+
+      const result = run({ SPLITMIND_ADMIN_TOKEN: adminToken, ...FAST, ...flaky(99) });
+
+      expect(result.status).toBe(1);
+      expectNeither(result);
+      expect(result.stdout).toMatch(/^1 of \d+ checks failed\.$/m);
+      expect(tokenPosts()).toBe(1);
+    });
+
+    it("the temporary-token delete failed (so no retry): one run, one summary", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_DELETE_FAILS: "1" });
+
+      expect(result.status).toBe(1);
+      expectNeither(result);
+      expect(result.stdout).toMatch(/^1 of \d+ checks failed\.$/m);
+      expect(tokenPosts()).toBe(1);
+    });
+
+    it("a first verify that throws (no retry)", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, FAKE_VERIFY_THROW: "1" });
+
+      expect(result.status).toBe(1);
+      expectNeither(result);
+    });
+  });
+
+  describe("2b: the second verify throws after a retry", () => {
+    it("keeps the #64 message with `run npm run verify`, exit 1, run 1 and the retry line printed, token redacted", () => {
+      const result = run({ ...INTERACTIVE, ...FAST, ...flaky(1), FAKE_THROW_ON_SECOND_RUN: "1" });
+
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain("deploy: deployed, but verify could not run:");
+      expect(result.stderr).toContain("run npm run verify");
+      // Run 1 ran in full and was shown, then the retry was announced.
+      expect(result.stdout).toMatch(/^FAIL {2}.+ {2}\(.*\)$/m);
+      expect(result.stdout.match(/^PASS {2}.+ {2}\(.*\)$/gm)!.length).toBeGreaterThanOrEqual(19);
+      expect(result.stdout).toMatch(RETRY_LINE);
+      // Both runs reached their token POST; the second one threw there.
+      expect(tokenPosts()).toBe(2);
+      // No summary, no success line.
+      expect(result.stdout).not.toMatch(/checks passed\./);
+      expect(result.stdout).not.toContain("==> Deployed. Open");
+      expect(result.stderr).not.toMatch(/verify check\(s\) failed; see above/);
+
+      const token = storedAdminToken();
+      expect(count(result.stderr, token)).toBe(0);
+      expect(count(result.stdout, token)).toBe(1);
+      expect(result.stderr).toContain("[redacted]");
     });
   });
 });
