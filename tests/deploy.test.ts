@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir, userInfo } from "node:os";
@@ -310,7 +310,7 @@ function readAccount(): FakeAccount {
   return JSON.parse(readFileSync(account, "utf8")) as FakeAccount;
 }
 
-function runDeploy(env: NodeJS.ProcessEnv, args: string[]) {
+function deployEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   // Secrets in the outer environment (e.g. a cloud session set up to deploy) must not leak into these runs.
   // Likewise the interactive seam (#64) and the log-sanitize flag: an outer value must not decide what these runs see.
   const {
@@ -324,10 +324,32 @@ function runDeploy(env: NodeJS.ProcessEnv, args: string[]) {
     SPLITMIND_VERIFY_RETRY_MS: _retryMs,
     ...outer
   } = process.env;
+  return { ...outer, SPLITMIND_WRANGLER: wrangler, FAKE_CF_STATE: account, ...env };
+}
+
+function runDeploy(env: NodeJS.ProcessEnv, args: string[]) {
   return spawnSync(process.execPath, [join(checkout, "scripts/deploy.ts"), ...args], {
     cwd: checkout,
     encoding: "utf8",
-    env: { ...outer, SPLITMIND_WRANGLER: wrangler, FAKE_CF_STATE: account, ...env },
+    env: deployEnv(env),
+  });
+}
+
+/** Like deployWith, but asynchronous, and keeps when (Date.now()) each piece of stdout arrived. */
+function deployWithTimedStdout(env: NodeJS.ProcessEnv): Promise<{ status: number | null; stderr: string; chunks: { at: number; text: string }[] }> {
+  if (existsSync(join(checkout, ".git"))) commitSuperproject(checkout, "test setup");
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, [join(checkout, "scripts/deploy.ts")], {
+      cwd: checkout,
+      env: deployEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks: { at: number; text: string }[] = [];
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (text: string) => chunks.push({ at: Date.now(), text }));
+    child.stderr.setEncoding("utf8").on("data", (text: string) => (stderr += text));
+    child.on("error", reject);
+    child.on("close", (status) => resolvePromise({ status, stderr, chunks }));
   });
 }
 
@@ -4282,6 +4304,21 @@ describe("spawn-error hardening (#210)", { timeout: 30_000 }, () => {
   });
 });
 
+// Shared by the #205 and #221 describes: the retry line deploy prints, the seam that makes one authenticated check fail
+// (each verify run makes exactly one GET /v1/providers), and the stub's request log (FAKE_VERIFY_LOG, one JSON line each).
+const RETRY_LINE = /^ {4}(\d+) check\(s\) failed right after setting secrets; retrying once in \S+s in case they are still propagating$/m;
+const PROVIDERS = "GET /v1/providers";
+const flaky = (times: number) => ({ FAKE_FLAKY_AUTH: `${PROVIDERS}:${times}` });
+type LoggedRequest = { method: string; path: string; auth: string; ts: number };
+function readVerifyLog(file: string): LoggedRequest[] {
+  return existsSync(file)
+    ? readFileSync(file, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as LoggedRequest)
+    : [];
+}
+
 describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
   const HINT = [
     "    This looks like an SSH session: wrangler login's browser callback goes to localhost on this machine. If the",
@@ -4289,11 +4326,7 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
     "    ssh -L 8976:localhost:8976 and re-run.",
   ].join("\n");
   const SSH = { SSH_CONNECTION: "203.0.113.5 50000 192.0.2.7 22" };
-  const RETRY_LINE = /^ {4}(\d+) check\(s\) failed right after setting secrets; retrying once in \S+s in case they are still propagating$/m;
   const FAILED_MESSAGE = /deploy: deployed, but \d+ verify check\(s\) failed; see above\. Re-run npm run verify after fixing\./;
-  // One authenticated check (the runtime token's provider list) fails; each verify run makes exactly one such request.
-  const PROVIDERS = "GET /v1/providers";
-  const flaky = (times: number) => ({ FAKE_FLAKY_AUTH: `${PROVIDERS}:${times}` });
   const FAST = { SPLITMIND_VERIFY_RETRY_MS: "0" };
 
   const count = (text: string, needle: string) => text.split(needle).length - 1;
@@ -4309,14 +4342,7 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
     return deployWith({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
   }
 
-  function requests(): { method: string; path: string; auth: string; ts: number }[] {
-    return existsSync(verifyLog)
-      ? readFileSync(verifyLog, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as { method: string; path: string; auth: string; ts: number })
-      : [];
-  }
+  const requests = () => readVerifyLog(verifyLog);
 
   /** How many times verify ran: it creates one temporary runtime token per run. */
   const verifyRuns = () => requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens").length;
@@ -4661,6 +4687,9 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
       // The checkout has no package.json of its own; give it the real one so `npm run verify` is the real script.
       copyFileSync(join(repo, "package.json"), join(checkout, "package.json"));
       const { NODE_OPTIONS: _o, SPLITMIND_ADMIN_TOKEN: _a, ...outer } = process.env;
+      // NODE_OPTIONS=--import=<stub> below is inherited by every node process this command starts, so the stub is loaded
+      // into npm itself as well as into scripts/verify-deployment.ts. That is harmless: npm makes no request through fetch
+      // that the stub's log would show (the assertions count only verify's requests).
       const result = spawnSync("npm", ["run", "--silent", "verify", "--", "--origin", "https://splitmind.fake-subdomain.workers.dev", "--trust-origin"], {
         cwd: checkout,
         encoding: "utf8",
@@ -5886,9 +5915,6 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
 });
 
 describe("verify retry output and coverage (#221)", { timeout: 60_000 }, () => {
-  const RETRY_LINE = /^ {4}(\d+) check\(s\) failed right after setting secrets; retrying once in \S+s in case they are still propagating$/m;
-  const PROVIDERS = "GET /v1/providers";
-  const flaky = (times: number) => ({ FAKE_FLAKY_AUTH: `${PROVIDERS}:${times}` });
   const FAST = { SPLITMIND_VERIFY_RETRY_MS: "0" };
   const FIRST_RUN_SUMMARY = /^(\d+) of (\d+) checks failed on the first run\.$/m;
 
@@ -5904,14 +5930,7 @@ describe("verify retry output and coverage (#221)", { timeout: 60_000 }, () => {
     return deployWith({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...env }, ...args);
   }
 
-  function requests(): { method: string; path: string; auth: string }[] {
-    return existsSync(verifyLog)
-      ? readFileSync(verifyLog, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as { method: string; path: string; auth: string })
-      : [];
-  }
+  const requests = () => readVerifyLog(verifyLog);
   const tokenPosts = () => requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens").length;
   const count = (text: string, needle: string) => text.split(needle).length - 1;
   const storedAdminToken = () => readAccount().secretValues.OOMOL_CONNECT_ADMIN_TOKEN!.replace(/\n$/, "");
@@ -5949,6 +5968,32 @@ describe("verify retry output and coverage (#221)", { timeout: 60_000 }, () => {
       expect(count(out, "checks failed on the first run.")).toBe(1);
       expect(count(out, "==> Verify (second run)")).toBe(1);
       expect(out.indexOf("==> Deployed.")).toBeGreaterThan(out.indexOf("All "));
+    });
+
+    it("`==> Verify (second run)` is printed after the wait, not before it", async () => {
+      const WAIT_MS = 1500;
+      const result = await deployWithTimedStdout({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...INTERACTIVE, SPLITMIND_VERIFY_RETRY_MS: String(WAIT_MS), ...flaky(1) });
+
+      expect(result.status, result.stderr).toBe(0);
+      const chunkWith = (needle: string | RegExp) =>
+        result.chunks.findIndex((chunk) => (typeof needle === "string" ? chunk.text.includes(needle) : needle.test(chunk.text)));
+      const retried = chunkWith(RETRY_LINE);
+      const header = chunkWith("==> Verify (second run)");
+      expect(retried, "the retry line arrived").toBeGreaterThan(-1);
+      expect(header, "the second-run header arrived").toBeGreaterThan(-1);
+      // The wait sits between them, so they cannot have been written in one go.
+      expect(header, "header and retry line arrived in separate pieces").toBeGreaterThan(retried);
+      // A timer never fires early, so the header is at least WAIT_MS after the retry line was written; allow slack for
+      // the retry line's own delivery delay.
+      const SLACK_MS = 400;
+      expect(result.chunks[header]!.at - result.chunks[retried]!.at).toBeGreaterThanOrEqual(WAIT_MS - SLACK_MS);
+      // The request log agrees: the header is not on screen until WAIT_MS after run 1's last request (its DELETE).
+      const log = requests();
+      const lastOfFirst = log.findIndex((request) => request.method === "DELETE");
+      expect(lastOfFirst, "run 1's DELETE was logged").toBeGreaterThan(-1);
+      expect(result.chunks[header]!.at - log[lastOfFirst]!.ts).toBeGreaterThanOrEqual(WAIT_MS - SLACK_MS);
+      // ...and it is on screen before run 2 makes its first request.
+      expect(result.chunks[header]!.at).toBeLessThanOrEqual(log[lastOfFirst + 1]!.ts + SLACK_MS);
     });
 
     it("run 2 failing too: the first-run summary and the second-run header still appear, then run 2's summary, exit 1", () => {
@@ -6050,6 +6095,9 @@ describe("verify retry output and coverage (#221)", { timeout: 60_000 }, () => {
       const token = storedAdminToken();
       expect(count(result.stderr, token)).toBe(0);
       expect(count(result.stdout, token)).toBe(1);
+      expect(result.stdout.indexOf(token), "the token is shown (generation block) before verify starts").toBeLessThan(
+        result.stdout.indexOf("==> Verify\n"),
+      );
       expect(result.stderr).toContain("[redacted]");
     });
   });
