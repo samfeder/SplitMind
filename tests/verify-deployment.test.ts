@@ -605,9 +605,13 @@ describe("verify() guards the admin token itself (#208)", () => {
       ["http://example.com", HTTP_ONLY_LOOPBACK],
       ["http://127.0.0.1.example.invalid", HTTP_ONLY_LOOPBACK],
       ["http://localhost.example.invalid", HTTP_ONLY_LOOPBACK],
-      ["http://localhost@example.invalid", "not in canonical form; use http://example.invalid"],
-      ["http://127.0.0.1@example.invalid", "not in canonical form; use http://example.invalid"],
-      ["http://[::1]@example.invalid", "not in canonical form; use http://example.invalid"],
+      // R1 (round 2): the canonical form http://example.invalid would itself be refused, so no hint toward it.
+      ["http://localhost@example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://127.0.0.1@example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://[::1]@example.invalid", HTTP_ONLY_LOOPBACK],
+      ["http://Example.com", HTTP_ONLY_LOOPBACK],
+      ["http://[::ffff:127.0.0.1]", HTTP_ONLY_LOOPBACK],
+      ["http://[::ffff:127.0.0.1]:8787", HTTP_ONLY_LOOPBACK],
       ["http://localhostx", HTTP_ONLY_LOOPBACK],
       ["http://10.0.0.5", HTTP_ONLY_LOOPBACK],
     ];
@@ -713,7 +717,8 @@ describe("npm run verify (main) applies the same origin and token rules (#208)",
     ["http://example.com", "use https (plain http only for 127.0.0.1 or [::1])"],
     ["http://example.invalid", "use https (plain http only for 127.0.0.1 or [::1])"],
     ["http://localhost.example.invalid", "use https (plain http only for 127.0.0.1 or [::1])"],
-    ["http://localhost@example.invalid", "not in canonical form; use http://example.invalid"],
+    ["http://localhost@example.invalid", "use https (plain http only for 127.0.0.1 or [::1])"],
+    ["http://[::ffff:127.0.0.1]", "use https (plain http only for 127.0.0.1 or [::1])"],
   ];
   for (const [origin, problem] of MAIN_PROBLEMS) {
     it(`--origin ${origin} exits 2 naming the problem (#213), before printing or sending anything`, async () => {
@@ -1732,11 +1737,16 @@ describe("verify and npm run verify check the origin with the shared predicate (
 
     it("a loopback IP that is not 127.0.0.1 or [::1] still needs https", async () => {
       const urls = watchFetch();
-      for (const origin of ["http://127.0.0.2", "http://0.0.0.0", "http://127.0.0.1:80", "http://2130706433", "http://127.1"]) {
+      for (const origin of ["http://127.0.0.2", "http://0.0.0.0", "http://[::ffff:127.0.0.1]"]) {
         const failure = await failureOf(origin);
 
-        expect(failure, origin).toBeInstanceOf(Error);
-        expect(failure!.message, origin).toMatch(/^refusing to send the admin token to .+: (use https|not in canonical form; use http:\/\/127\.0\.0\.1)/);
+        expect(failure!.message, origin).toBe(refusedMessage(origin, HTTP_ONLY_LOOPBACK));
+      }
+      // The same loopback host written in a non-canonical way is told its canonical form, which verify does accept.
+      for (const origin of ["http://127.0.0.1:80", "http://2130706433", "http://127.1"]) {
+        const failure = await failureOf(origin);
+
+        expect(failure!.message, origin).toBe(refusedMessage(origin, "not in canonical form; use http://127.0.0.1"));
       }
       expect(urls).toEqual([]);
     });

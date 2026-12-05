@@ -13,6 +13,7 @@ import {
   staleDependencies,
   staleDependenciesMessage,
   verifyRetryMs,
+  workersDevOrigin,
 } from "../scripts/deploy.ts";
 import { commitSuperproject, git, initFixtureRepo } from "./git-fixture.ts";
 
@@ -3080,6 +3081,7 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
             'if [ -n "${CF_API_TOKEN+x}" ]; then echo "CF_API_TOKEN=set" >> "$FAKE_ENV_LOG"; else echo "CF_API_TOKEN=unset" >> "$FAKE_ENV_LOG"; fi',
             'if [ -n "${CF_API_KEY+x}" ]; then echo "CF_API_KEY=set" >> "$FAKE_ENV_LOG"; else echo "CF_API_KEY=unset" >> "$FAKE_ENV_LOG"; fi',
             'if [ -n "${CF_EMAIL+x}" ]; then echo "CF_EMAIL=set" >> "$FAKE_ENV_LOG"; else echo "CF_EMAIL=unset" >> "$FAKE_ENV_LOG"; fi',
+            'for name in CLOUDFLARE_API_USER_SERVICE_KEY CLOUDFLARE_ACCESS_CLIENT_ID CLOUDFLARE_ACCESS_CLIENT_SECRET WRANGLER_CF_AUTHORIZATION_TOKEN WRANGLER_BASIN_SQL_AUTH_TOKEN; do if [ -n "$(printenv "$name")" ]; then echo "$name=set" >> "$FAKE_ENV_LOG"; else echo "$name=unset" >> "$FAKE_ENV_LOG"; fi; done',
             'exec "$FAKE_INNER_BOOTSTRAP"',
             "",
           ].join("\n"),
@@ -3140,6 +3142,29 @@ describe("one command from a fresh clone (#64 part 2)", { timeout: 30_000 }, () 
         expect(seen()).toEqual(expect.arrayContaining(["CLOUDFLARE_API_KEY=unset", "CLOUDFLARE_EMAIL=unset"]));
         expect(seen()).not.toContain("CLOUDFLARE_API_KEY=set");
         expect(seen()).not.toContain("CLOUDFLARE_EMAIL=set");
+      });
+
+      it("every other credential name wrangler reads is not passed down either (#213 R4)", () => {
+        rmSync(join(engine, "node_modules"), { recursive: true });
+        const names = [
+          "CLOUDFLARE_API_USER_SERVICE_KEY",
+          "CLOUDFLARE_ACCESS_CLIENT_ID",
+          "CLOUDFLARE_ACCESS_CLIENT_SECRET",
+          "WRANGLER_CF_AUTHORIZATION_TOKEN",
+          "WRANGLER_BASIN_SQL_AUTH_TOKEN",
+        ];
+
+        const result = run({
+          ...INTERACTIVE,
+          ...recordingBootstrap(),
+          ...Object.fromEntries(names.map((name) => [name, `fake-${name.toLowerCase()}-for-the-test`])),
+        });
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(bootstrapRuns()).toHaveLength(1);
+        expect(seen()).toEqual(expect.arrayContaining(names.map((name) => `${name}=unset`)));
+        for (const name of names) expect(seen(), name).not.toContain(`${name}=set`);
+        for (const name of names) expect(result.stdout + result.stderr).not.toContain(`fake-${name.toLowerCase()}-for-the-test`);
       });
 
       it("the deprecated wrangler aliases CF_API_TOKEN, CF_API_KEY and CF_EMAIL are not passed down either (#213)", () => {
@@ -4648,13 +4673,21 @@ describe("originProblem: the one origin predicate (#213)", () => {
     [" https://b.example", canonical("https://b.example"), canonical("https://b.example")],
     ["https://b.\texample", canonical("https://b.example"), canonical("https://b.example")],
     ["https://bücher.example", canonical("https://xn--bcher-kva.example"), canonical("https://xn--bcher-kva.example")],
-    ["http://127.0.0.1:80", canonical("http://127.0.0.1"), canonical("http://127.0.0.1")],
-    ["http://2130706433", canonical("http://127.0.0.1"), canonical("http://127.0.0.1")],
-    ["http://127.1", canonical("http://127.0.0.1"), canonical("http://127.0.0.1")],
-    ["http://[0:0:0:0:0:0:0:1]", canonical("http://[::1]"), canonical("http://[::1]")],
-    ["http://user:pw@127.0.0.1:8787", canonical("http://127.0.0.1:8787"), canonical("http://127.0.0.1:8787")],
-    ["http://localhost@example.invalid", canonical("http://example.invalid"), canonical("http://example.invalid")],
-    ["http://127.0.0.1@example.invalid", canonical("http://example.invalid"), canonical("http://example.invalid")],
+    // R1 (round 2): when the canonical form would itself be refused, the hint would point at a refused origin, so the
+    // scheme problem is given instead. http://127.0.0.1 is refused with loopbackHttp false and accepted with it true.
+    ["http://127.0.0.1:80", "use https", canonical("http://127.0.0.1")],
+    ["http://127.0.0.1/", "use https", canonical("http://127.0.0.1")],
+    ["http://2130706433", "use https", canonical("http://127.0.0.1")],
+    ["http://127.1", "use https", canonical("http://127.0.0.1")],
+    ["http://[0:0:0:0:0:0:0:1]", "use https", canonical("http://[::1]")],
+    ["http://user:pw@127.0.0.1:8787", "use https", canonical("http://127.0.0.1:8787")],
+    ["http://HTTP-ONLY.example", "use https", LOOPBACK_ONLY],
+    ["http://Example.com", "use https", LOOPBACK_ONLY],
+    ["http://LOCALHOST", "use https", LOOPBACK_ONLY],
+    ["http://localhost@example.invalid", "use https", LOOPBACK_ONLY],
+    ["http://127.0.0.1@example.invalid", "use https", LOOPBACK_ONLY],
+    ["http://[::ffff:127.0.0.1]", "use https", LOOPBACK_ONLY],
+    ["http://[::ffff:127.0.0.1]:8787", "use https", LOOPBACK_ONLY],
     // canonical-form hints are only for http(s) origins; any other parsed origin is just not an origin we take
     ["ftp://B.example", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
     ["ws://B.example", NOT_AN_ORIGIN, NOT_AN_ORIGIN],
@@ -4707,6 +4740,21 @@ describe("originProblem: the one origin predicate (#213)", () => {
     }
   });
 
+  it("a canonical-form hint never points at an origin the same call would refuse (R1)", () => {
+    const inputs = [...table.map(([origin]) => origin), "http://Example.com", "http://127.0.0.1/x", "HTTP://127.0.0.1", "http://[::ffff:127.0.0.1]"];
+    let hints = 0;
+    for (const origin of inputs) {
+      for (const loopbackHttp of [false, true]) {
+        const problem = originProblem(origin, { loopbackHttp });
+        const hint = problem?.match(/^not in canonical form; use (.+)$/)?.[1];
+        if (hint === undefined) continue;
+        hints++;
+        expect(originProblem(hint, { loopbackHttp }), `${JSON.stringify(origin)} loopbackHttp=${loopbackHttp} suggests ${hint}`).toBeUndefined();
+      }
+    }
+    expect(hints).toBeGreaterThan(20);
+  });
+
   it("agrees with a hand-written oracle on every combination of scheme, userinfo, host, port and suffix", () => {
     // The oracle works on the pieces, never parses anything, and so does not share the predicate's way of deciding.
     const schemes = ["https", "http", "HTTPS", "ftp"];
@@ -4736,6 +4784,9 @@ describe("originProblem: the one origin predicate (#213)", () => {
                 const problem = originProblem(origin, { loopbackHttp });
                 expect(problem === undefined, `${JSON.stringify(origin)} loopbackHttp=${loopbackHttp}: ${problem}`).toBe(expected);
                 if (problem !== undefined) expect(problem.length).toBeGreaterThan(0);
+                // R1: a canonical-form hint is only given when the hinted origin is itself acceptable here.
+                const hint = problem?.match(/^not in canonical form; use (.+)$/)?.[1];
+                if (hint !== undefined) expect(originProblem(hint, { loopbackHttp }), `${JSON.stringify(origin)} -> ${hint}`).toBeUndefined();
                 checked++;
               }
             }
@@ -4753,6 +4804,51 @@ describe("originProblem: the one origin predicate (#213)", () => {
       expect(text, file).not.toMatch(/\^https\??:/);
       expect(text, file).not.toContain("must be https://host with no path");
     }
+  });
+});
+
+describe("workersDevOrigin picks only a plain https workers.dev origin (#213 R2)", () => {
+  const pick = (...targets: string[]) => workersDevOrigin({ targets });
+
+  it("takes https://<worker>.<subdomain>.workers.dev", () => {
+    expect(pick("https://a.b.workers.dev")).toBe("https://a.b.workers.dev");
+    expect(pick("https://splitmind.fake-subdomain.workers.dev")).toBe("https://splitmind.fake-subdomain.workers.dev");
+    expect(pick("https://a1-x.b-2.workers.dev")).toBe("https://a1-x.b-2.workers.dev");
+  });
+
+  const refused = [
+    "https://a.b.workers.dev:8443",
+    "https://a.b.workers.dev:443",
+    "http://a.b.workers.dev",
+    "http://a.b.workers.dev:8787",
+    "https://a.b.workers.dev/x",
+    "https://a.b.workers.dev/",
+    "https://a.b.workers.dev?x",
+    "https://a.b.workers.dev#x",
+    "https://u@a.b.workers.dev",
+    "https://A.b.workers.dev",
+    "https://b.workers.dev",
+    "https://a.b.c.workers.dev",
+    "https://a.b.workers.dev.evil.example",
+    "https://a.b.workers.devx",
+    "https://workers.dev",
+    "https://a_b.c.workers.dev",
+    "not a url",
+    "",
+  ];
+  for (const target of refused) {
+    it(`refuses ${JSON.stringify(target)}`, () => {
+      expect(pick(target)).toBeUndefined();
+    });
+  }
+
+  it("skips a refused target and returns the first acceptable one, in order", () => {
+    expect(pick("https://a.b.workers.dev:8443", "http://a.b.workers.dev", "https://c.d.workers.dev", "https://e.f.workers.dev")).toBe("https://c.d.workers.dev");
+    expect(pick("https://custom.example", "https://a.b.workers.dev")).toBe("https://a.b.workers.dev");
+  });
+
+  it("has nothing to return for no targets", () => {
+    expect(pick()).toBeUndefined();
   });
 });
 
@@ -4815,6 +4911,8 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
       ["https://b.example/mcp", "not in canonical form; use https://b.example"],
       ["HTTPS://b.example", "not in canonical form; use https://b.example"],
       ["http://127.0.0.1:8787", "use https"],
+      ["http://127.0.0.1:80", "use https"],
+      ["http://Example.com", "use https"],
       ["http://[::1]:8787", "use https"],
       ["http://localhost", "use https"],
       ["http://b.example", "use https"],
