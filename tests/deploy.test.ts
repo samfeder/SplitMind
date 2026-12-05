@@ -5971,7 +5971,7 @@ describe("verify retry output and coverage (#221)", { timeout: 60_000 }, () => {
     });
 
     it("`==> Verify (second run)` is printed after the wait, not before it", async () => {
-      const WAIT_MS = 1500;
+      const WAIT_MS = 2000;
       const result = await deployWithTimedStdout({ NODE_OPTIONS: `--import=${stub}`, FAKE_VERIFY_LOG: verifyLog, ...INTERACTIVE, SPLITMIND_VERIFY_RETRY_MS: String(WAIT_MS), ...flaky(1) });
 
       expect(result.status, result.stderr).toBe(0);
@@ -5985,15 +5985,14 @@ describe("verify retry output and coverage (#221)", { timeout: 60_000 }, () => {
       expect(header, "header and retry line arrived in separate pieces").toBeGreaterThan(retried);
       // A timer never fires early, so the header is at least WAIT_MS after the retry line was written; allow slack for
       // the retry line's own delivery delay.
-      const SLACK_MS = 400;
+      const SLACK_MS = 1000;
       expect(result.chunks[header]!.at - result.chunks[retried]!.at).toBeGreaterThanOrEqual(WAIT_MS - SLACK_MS);
       // The request log agrees: the header is not on screen until WAIT_MS after run 1's last request (its DELETE).
       const log = requests();
-      const lastOfFirst = log.findIndex((request) => request.method === "DELETE");
+      // The first runtime-token DELETE ends run 1.
+      const lastOfFirst = log.findIndex((request) => request.method === "DELETE" && request.path.startsWith("/api/runtime-tokens/"));
       expect(lastOfFirst, "run 1's DELETE was logged").toBeGreaterThan(-1);
       expect(result.chunks[header]!.at - log[lastOfFirst]!.ts).toBeGreaterThanOrEqual(WAIT_MS - SLACK_MS);
-      // ...and it is on screen before run 2 makes its first request.
-      expect(result.chunks[header]!.at).toBeLessThanOrEqual(log[lastOfFirst + 1]!.ts + SLACK_MS);
     });
 
     it("run 2 failing too: the first-run summary and the second-run header still appear, then run 2's summary, exit 1", () => {

@@ -3,7 +3,7 @@ Upstream issue: not filed yet. Tests only: clarity fixes in the #201 email-watch
 
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sam Feder <noreply@splitmind.invalid>
-Date: Sat, 5 Dec 2026 11:05:50 -0300
+Date: Sat, 5 Dec 2026 11:23:04 -0300
 Subject: [PATCH] test(email-watch): clarity fixes in the #201 tests (#217)
 
 ---
@@ -11,7 +11,7 @@ Subject: [PATCH] test(email-watch): clarity fixes in the #201 tests (#217)
  1 file changed, 4 insertions(+), 2 deletions(-)
 
 diff --git a/src/server/email-watch/watcher.test.ts b/src/server/email-watch/watcher.test.ts
-index a4d130c5..47b9468f 100644
+index a4d130c5..f4686e77 100644
 --- a/src/server/email-watch/watcher.test.ts
 +++ b/src/server/email-watch/watcher.test.ts
 @@ -4608,6 +4608,8 @@ class RecordPagesMailbox extends FakeMailbox {
@@ -28,7 +28,7 @@ index a4d130c5..47b9468f 100644
          const calls = await invoke(r);
  
 -        expect(4 * 9 + 4).toBe(40);
-+        // 4 * 9 + 4 = 40: nine records of four ids, plus four more.
++        // 4 * 9 + 4 = 40: the nine idle connections ahead cost 4 units each (reserve 2 + list 2); n10 gets the last 4.
          expect(charged(calls.filter((call) => names.indexOf(String(call.connectionName)) < 9))).toBe(36);
          expect(actionsFor(calls, "n10")).toEqual([LIST]);
          expect(await cursorOf(r, "n10")).toMatchObject({
