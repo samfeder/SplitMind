@@ -79,8 +79,9 @@ function authRefusal({ status, carried }: AuthStatus): boolean {
 
 /** Build `path` against `origin`, refusing any result on another origin (`//host`, `/\\host`, absolute URLs) before fetch. */
 export function sameOriginUrl(path: string, origin: string): URL {
-  const url = new URL(path, origin);
   const expected = new URL(origin).origin;
+  if (expected === "null") throw new Error("refusing to send: the origin is not an http(s) origin");
+  const url = new URL(path, origin);
   if (url.origin !== expected) throw new Error(`refusing to send to ${url.origin}: not ${expected}`);
   return url;
 }
