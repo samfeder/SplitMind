@@ -14,7 +14,7 @@ npm run verify -- --origin https://<other-origin> --trust-origin   # an origin d
 ```
 
 An `--origin` that differs from the one deploy saved is asked about first (`[y/N]`), because the admin token goes
-there. Without a terminal it is refused; pass `--trust-origin` to send the token there anyway.
+there. A state file with neither a saved origin nor targets is asked about the same way. Without a terminal it is refused; pass `--trust-origin` to send the token there anyway.
 
 It asks for the admin token with hidden input (or reads `SPLITMIND_ADMIN_TOKEN`). It never prints it. It creates
 one temporary runtime token, which is allowed every proxy and every action, so any refusal it sees comes from the

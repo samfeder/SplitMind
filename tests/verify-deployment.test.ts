@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -2413,6 +2413,95 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
     });
   });
 
+  // #1493 (B1): a state file that exists but cannot be READ (a directory, no read permission) is unreadable with the Node
+  // error code in its reason, not "not valid JSON": the file was never parsed. A file that reads but does not parse keeps
+  // "not valid JSON".
+  describe("#1493 A1: a state file that exists but cannot be read", () => {
+    const STATE = () => join(dir, "splitmind.local.json");
+    const asRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+    it("a directory, no --origin: exit 2 with 'cannot be read (EISDIR)', zero requests, no 'not valid JSON'", async () => {
+      mkdirSync(STATE());
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("verify: splitmind.local.json is unreadable (cannot be read (EISDIR)); pass --origin <origin> or re-run npm run deploy");
+      expect(result.stderr).toContain("is unreadable (cannot be read (EISDIR))");
+      expect(result.stderr).not.toContain("not valid JSON");
+      noCrash(result.stderr);
+      expect(result.stdout).not.toContain("Verifying");
+      expect(recorded()).toEqual([]);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    });
+
+    it("a directory, --origin, not interactive: the unreadable refusal naming 'cannot be read (EISDIR)', and the server sees nothing", async () => {
+      mkdirSync(STATE());
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(UNREADABLE_REFUSAL("cannot be read (EISDIR)", origin));
+      expect(result.stderr).toContain("cannot be read");
+      expect(result.stderr).not.toContain("not valid JSON");
+      expect(result.stderr).not.toContain(DECLINED);
+      noCrash(result.stderr);
+      expect(countedRequests).toEqual([]);
+      expect(result.stdout + result.stderr).not.toContain(ADMIN);
+    });
+
+    it("a directory, --origin, interactive: the unreadable question is asked (control: the question text names no reason), and 'n' sends nothing", async () => {
+      mkdirSync(STATE());
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin], { input: "n\n" });
+
+      expect(result.stdout).toContain(UNREADABLE_QUESTION(origin));
+      expect(result.stderr).toContain(DECLINED);
+      expect(result.status).toBe(2);
+      expect(countedRequests).toEqual([]);
+    });
+
+    it.skipIf(asRoot)("a file with no read permission, no --origin: exit 2 with 'cannot be read (EACCES)', its contents never printed", async () => {
+      writeRaw(`{"origin":"https://${LEAK}.example"}`);
+      chmodSync(STATE(), 0o000);
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("verify: splitmind.local.json is unreadable (cannot be read (EACCES)); pass --origin <origin> or re-run npm run deploy");
+      expect(result.stderr).not.toContain("not valid JSON");
+      noCrash(result.stderr);
+      expect(result.stdout).not.toContain(LEAK);
+      expect(recorded()).toEqual([]);
+    });
+
+    it.skipIf(asRoot)("a file with no read permission, --origin, not interactive: the refusal naming 'cannot be read (EACCES)', zero requests", async () => {
+      writeRaw(`{"origin":"https://${LEAK}.example"}`);
+      chmodSync(STATE(), 0o000);
+      const origin = await startCounting();
+
+      const result = await run(["--origin", origin]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(UNREADABLE_REFUSAL("cannot be read (EACCES)", origin));
+      noCrash(result.stderr);
+      expect(countedRequests).toEqual([]);
+    });
+
+    it("a file that reads but does not parse still says 'not valid JSON', never 'cannot be read' (control)", async () => {
+      writeRaw("{not json");
+
+      const result = await run([], { recorder: true });
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(NO_ORIGIN("not valid JSON"));
+      expect(result.stderr).not.toContain("cannot be read");
+      expect(recorded()).toEqual([]);
+    });
+  });
+
   describe("A3: origins are compared exactly; there is no trailing-slash rule", () => {
     it("a saved origin https://x.example/ (no --origin): exit 2 with the canonical-form problem, zero requests", async () => {
       save("https://x.example/");
@@ -2680,6 +2769,29 @@ describe("npm run verify: unreadable state, exact origins, lastTargets without a
       ["a failed-early deploy (workerName and d1 only)", '{"workerName":"x","d1":{"name":"x-db","id":"1"}}'],
       ["a workerName only", '{"workerName":"splitmind"}'],
     ];
+
+    // #1493 N1: the unvouched check reads the two fields themselves. JSON.parse makes "__proto__" and "constructor" ordinary
+    // own keys, so neither can stand in for `origin` or `lastTargets`: the file still vouches for nothing. Passes before and after.
+    describe("#1493 N1: keys that look inherited do not vouch for --origin", () => {
+      const keys: [string, (origin: string) => string][] = [
+        ["__proto__ holding origin and lastTargets", (origin) => `{"__proto__":{"origin":"${origin}","lastTargets":["${origin}"]}}`],
+        ["constructor holding origin", (origin) => `{"constructor":{"origin":"${origin}"}}`],
+      ];
+      for (const [label, content] of keys) {
+        it(`${label}, --origin X, not interactive: refused as unvouched, zero requests`, async () => {
+          const origin = await startCounting();
+          writeRaw(content(origin));
+
+          const result = await run(["--origin", origin]);
+
+          expect(result.status, result.stdout + result.stderr).toBe(2);
+          expect(result.stderr).toContain(UNVOUCHED_REFUSAL(origin));
+          expect(result.stdout).not.toContain("Verifying");
+          expect(countedRequests).toEqual([]);
+          expect(result.stdout + result.stderr).not.toContain(ADMIN);
+        });
+      }
+    });
 
     describe("A1: not interactive, no --trust-origin: exit 2 with the pinned text, and the server sees nothing", () => {
       for (const [label, content] of UNVOUCHED) {
@@ -2955,8 +3067,7 @@ describe("verify() marks authentication refusals of a just-set secret as authFai
     expect(failed.length, `failed: ${failed.map((each) => each.name).join(" | ")}`).toBe(markedNames.length + unmarkedNames.length);
     for (const wanted of flagged) expect(markedNames.some((name) => matchesName(name, wanted)), `${String(wanted)} should be marked authFailure; marked: ${markedNames.join(" | ")}`).toBe(true);
     for (const wanted of unflagged) expect(unmarkedNames.some((name) => matchesName(name, wanted)), `${String(wanted)} should fail unmarked; unmarked: ${unmarkedNames.join(" | ")}`).toBe(true);
-    expect(markedNames.length, `marked: ${markedNames.join(" | ")}`).toBeGreaterThanOrEqual(flagged.length);
-    expect(markedNames.length, `marked: ${markedNames.join(" | ")}`).toBeLessThanOrEqual(flagged.length);
+    expect(markedNames.length, `marked: ${markedNames.join(" | ")}`).toBe(flagged.length);
     expect(unmarkedNames.length, `unmarked: ${unmarkedNames.join(" | ")}`).toBe(unflagged.length);
   }
 
@@ -3024,6 +3135,57 @@ describe("verify() marks authentication refusals of a just-set secret as authFai
 
       expectFlags(await checksWith((request) => (blocked(request) ? { status: 401 } : undefined)), [/^the \d+ blocked action\(s\) are refused by policy$/], []);
       expectFlags(await checksWith((request) => (blocked(request) ? { status: 403, errorCode: "forbidden" } : undefined)), [], [/^the \d+ blocked action\(s\) are refused by policy$/]);
+    });
+
+    // #1493 B2: the blocked-actions check is an authFailure only when EVERY answer that was not action_blocked was a 401.
+    // A mixed run has a real failure in it that a second run would not clear, so deploy must not retry on it.
+    describe("#1493 the blocked-actions check marks authFailure only when every non-blocked answer was 401", () => {
+      const BLOCKED_CHECK = /^the \d+ blocked action\(s\) are refused by policy$/;
+      const FIRST = "/v1/actions/gmail.update_vacation_settings";
+      const SECOND = "/v1/actions/gmail.update_imap_settings";
+      const answerBlocked = (byPath: Record<string, Answer>) => (request: Req) => (request.who === "runtime" ? byPath[request.path] : undefined);
+      const OK_200: Answer = { status: 200, errorCode: "ok" };
+
+      it("a 401 and a 200: failed, not marked", async () => {
+        expectFlags(await checksWith(answerBlocked({ [FIRST]: { status: 401 }, [SECOND]: OK_200 })), [], [BLOCKED_CHECK]);
+      });
+
+      it("a 200 and a 401 (other order): failed, not marked", async () => {
+        expectFlags(await checksWith(answerBlocked({ [FIRST]: OK_200, [SECOND]: { status: 401 } })), [], [BLOCKED_CHECK]);
+      });
+
+      it("a 401 and a 500: failed, not marked", async () => {
+        expectFlags(await checksWith(answerBlocked({ [FIRST]: { status: 401 }, [SECOND]: { status: 500, errorCode: "internal" } })), [], [BLOCKED_CHECK]);
+      });
+
+      it("a 401 and a 403: failed, not marked", async () => {
+        expectFlags(await checksWith(answerBlocked({ [FIRST]: { status: 401 }, [SECOND]: { status: 403, errorCode: "forbidden" } })), [], [BLOCKED_CHECK]);
+      });
+
+      it("two 401s, the other three action_blocked: marked", async () => {
+        expectFlags(await checksWith(answerBlocked({ [FIRST]: { status: 401 }, [SECOND]: { status: 401 } })), [BLOCKED_CHECK], []);
+      });
+
+      it("one 401, the other four action_blocked: marked (every non-blocked answer was 401)", async () => {
+        expectFlags(await checksWith(answerBlocked({ [SECOND]: { status: 401 } })), [BLOCKED_CHECK], []);
+      });
+
+      it("every blocked action answers 401: marked", async () => {
+        expectFlags(await checksWith((request) => (request.who === "runtime" && request.path.startsWith("/v1/actions/gmail.") ? { status: 401 } : undefined)), [BLOCKED_CHECK], []);
+      });
+
+      it("every blocked action answers action_blocked: the check passes and carries no flag", async () => {
+        const checks = await checksWith(() => undefined);
+
+        const check = checks.find((each) => BLOCKED_CHECK.test(each.name));
+        expect(check?.ok).toBe(true);
+        expect(flag(check!)).toBeUndefined();
+        expect(checks.filter((each) => !each.ok)).toEqual([]);
+      });
+
+      it("a single non-401 failure with no 401 anywhere (a 500): failed, not marked", async () => {
+        expectFlags(await checksWith(answerBlocked({ [FIRST]: { status: 500, errorCode: "internal" } })), [], [BLOCKED_CHECK]);
+      });
     });
 
     it("marks per check, not per run: a refused providers list and a missing CSP in one run mark only the first", async () => {
