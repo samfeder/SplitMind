@@ -3816,7 +3816,117 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       expect(result.stdout).not.toContain("==> Verify");
       expect(result.stderr).not.toContain("not running verify");
       expect(result.stderr).not.toContain("deploy:");
+      expect(result.stderr).toBe("");
       expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    // #235 C1: the health check builds its URL with new URL("/health", origin), so an old saved origin with a trailing slash
+    // asks for /health, not //health. The stand-in serves //health like /health but logs the raw path, so the log tells them apart.
+    it("a saved origin with a trailing slash: the health check requests /health, never //health (#235)", () => {
+      saveOrigin("https://x.example/");
+      setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      const paths = requests()
+        .filter((request) => request.host === "x.example")
+        .map((request) => `${request.method} ${request.path}`);
+      expect(paths).toContain("GET /health");
+      expect(paths.filter((path) => path.includes("//"))).toEqual([]);
+      expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+    });
+
+    it("a canonical saved origin: the health check still requests exactly /health (control, #235)", () => {
+      saveOrigin(SAVED);
+      setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
+
+      const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, SAVED) });
+
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      const paths = requests()
+        .filter((request) => request.host === hostOf(SAVED))
+        .map((request) => `${request.method} ${request.path}`);
+      expect(paths).toContain("GET /health");
+      expect(paths.filter((path) => path.includes("//"))).toEqual([]);
+    });
+
+    // #235 C2: with no token the advice is `npm run verify`, which accepts http to 127.0.0.1 and [::1], so a saved loopback
+    // http origin gets the targets line (run-verify when it is a target, the skip line when not), not "verify cannot run".
+    describe("no admin token and a saved loopback http origin (#235)", () => {
+      const noToken = () =>
+        setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
+
+      for (const loopback of ["http://127.0.0.1:8787"]) {
+        it(`${loopback}, not a target: the skip line, not 'verify cannot run'; exit 0, nothing carries a token (#235)`, () => {
+          saveOrigin(loopback);
+          noToken();
+
+          const result = run({ ...INTERACTIVE });
+
+          expect(result.status, result.stdout + result.stderr).toBe(0);
+          expect(result.stdout).toContain(SKIP_LINE(loopback));
+          expect(result.stdout).not.toContain("verify cannot run");
+          expect(result.stdout).not.toContain("==> Verify");
+          expect(result.stderr).toBe("");
+          expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+        });
+
+        it(`${loopback}, a target of this deploy: the run-verify line, not 'verify cannot run' (#235)`, () => {
+          saveOrigin(loopback);
+          noToken();
+
+          const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, loopback) });
+
+          expect(result.status, result.stdout + result.stderr).toBe(0);
+          expect(result.stdout).toContain(RUN_LINE);
+          expect(result.stdout).not.toContain("verify cannot run");
+          expect(result.stdout).not.toContain(SKIP_PREFIX);
+          expect(result.stdout).not.toContain("==> Verify");
+          expect(result.stderr).toBe("");
+          expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+        });
+      }
+
+      it("control: a non-canonical origin (trailing slash) still gets 'verify cannot run' (#235)", () => {
+        saveOrigin("https://x.example/");
+        noToken();
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(PROBLEM_LINE("https://x.example/"));
+        expect(result.stdout).not.toContain(RUN_LINE);
+        expect(result.stdout).not.toContain(SKIP_PREFIX);
+        expect(result.stderr).toBe("");
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+      });
+
+      it("control: a loopback http origin with a non-canonical form (trailing slash) still gets 'verify cannot run' (#235)", () => {
+        saveOrigin("http://127.0.0.1:8787/");
+        noToken();
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(PROBLEM_LINE("http://127.0.0.1:8787/"));
+        expect(result.stdout).not.toContain(SKIP_PREFIX);
+        expect(result.stderr).toBe("");
+      });
+
+      it("control: http to a non-loopback host still gets 'verify cannot run' (#235)", () => {
+        saveOrigin("http://example.com");
+        noToken();
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(PROBLEM_LINE("http://example.com"));
+        expect(result.stdout).not.toContain(RUN_LINE);
+        expect(result.stdout).not.toContain(SKIP_PREFIX);
+        expect(result.stderr).toBe("");
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+      });
     });
 
     it("with no admin token and an origin that IS a target: the run-verify line stays, no stderr line (control, #219)", () => {
