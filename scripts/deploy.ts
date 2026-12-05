@@ -40,6 +40,26 @@ const secretSources: Record<string, string> = {
 };
 
 /** An admin token is sent in an Authorization header, so it must be printable ASCII (no spaces or controls). */
+/**
+ * Why this string is not an origin the admin token may be sent to, or undefined when it is one. The string must equal
+ * what `new URL` reports as its origin, so what is checked is exactly what fetch requests. https always passes; plain
+ * http passes only with loopbackHttp, and only for 127.0.0.1 or [::1] (localhost goes through the OS resolver).
+ */
+export function originProblem(origin: string, options: { loopbackHttp: boolean }): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return "not a URL origin";
+  }
+  const isWeb = url.protocol === "https:" || url.protocol === "http:";
+  if (url.origin !== origin) return isWeb ? `not in canonical form; use ${url.origin}` : "not a URL origin";
+  if (url.protocol === "https:") return undefined;
+  if (url.protocol !== "http:") return "use https";
+  if (!options.loopbackHttp) return "use https";
+  return ["127.0.0.1", "[::1]"].includes(url.hostname) ? undefined : "use https (plain http only for 127.0.0.1 or [::1])";
+}
+
 export function tokenCharsProblem(value: string): string | undefined {
   return /^[\x21-\x7e]+$/.test(value) ? undefined : "must be printable ASCII with no spaces or control characters";
 }
@@ -146,7 +166,14 @@ export function parseDeployRecord(ndjson: string): DeployRecord | undefined {
 
 /** The workers.dev URL among a deploy's targets. */
 export function workersDevOrigin(record: DeployRecord): string | undefined {
-  return record.targets.find((target) => /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(target));
+  return record.targets.find((target) => {
+    try {
+      const url = new URL(target);
+      return url.protocol === "https:" && url.origin === target && /^[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(url.hostname);
+    } catch {
+      return false;
+    }
+  });
 }
 
 function stripComments(text: string): string {
@@ -177,7 +204,7 @@ export function bootstrapCommand(env: NodeJS.ProcessEnv = process.env): string[]
  */
 function bootstrapEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const child: NodeJS.ProcessEnv = { ...env, PATH: [dirname(process.execPath), env.PATH].filter(Boolean).join(delimiter) };
-  for (const name of [...Object.values(secretSources), "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL"]) delete child[name];
+  for (const name of [...Object.values(secretSources), "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL", "CF_API_TOKEN", "CF_API_KEY", "CF_EMAIL"]) delete child[name];
   return child;
 }
 
@@ -764,8 +791,9 @@ async function main(): Promise<number> {
     console.log("Usage: node scripts/deploy.ts [--name <worker-name>] [--origin <url>] [--render-only] [--dry-run] [--allow-dirty]");
     return 0;
   }
-  if (values.origin !== undefined && !/^https:\/\/[^/\s]+$/.test(values.origin)) {
-    console.error("deploy: --origin must be https://host with no path or trailing slash");
+  const originError = values.origin === undefined ? undefined : originProblem(values.origin, { loopbackHttp: false });
+  if (originError) {
+    console.error(`deploy: --origin ${values.origin}: ${originError}`);
     return 2;
   }
 
@@ -877,8 +905,9 @@ async function main(): Promise<number> {
     console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
     return 0;
   }
-  if (!/^https:\/\/[^/\s]+$/.test(state.origin)) {
-    console.error("deploy: not running verify against a non-https origin");
+  const verifyOriginError = originProblem(state.origin, { loopbackHttp: false });
+  if (verifyOriginError) {
+    console.error(`deploy: not running verify against ${state.origin}: ${verifyOriginError}`);
     console.log("==> Deployed. Run npm run verify to check it (it asks for the admin token).");
     return 0;
   }
