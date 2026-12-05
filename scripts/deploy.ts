@@ -219,7 +219,7 @@ function bootstrapIfNeeded(): void {
   const [command, ...args] = bootstrapCommand();
   const result = spawnSync(command!, args, { cwd: root, stdio: "inherit", env: bootstrapEnvironment() });
   if (result.error || result.status !== 0) {
-    const exit = result.error ? `could not start: ${result.error.message}` : `exit ${result.status}`;
+    const exit = result.error ? `could not start: ${result.error.message}` : failure(result);
     throw new Error(`scripts/bootstrap.sh failed (${exit}); fix the error above and re-run npm run deploy`);
   }
 }
@@ -260,17 +260,107 @@ function ensureLoggedIn(): void {
 }
 
 const MIN_SECRET_PREFIX = 4;
+const MIN_SECRET_RUN = 8;
 const MAX_FORWARDED_STDERR = 64 * 1024;
 
-/** Replaces the secret, and a cut-off start of it at the very end of the output, with [redacted]. */
-function redact(output: string | null | undefined, secret: string | undefined): string {
+/** How a finished process failed: `signal SIGKILL` when a signal ended it, otherwise `exit N`. */
+function failure(result: { status: number | null; signal?: NodeJS.Signals | null }): string {
+  return result.status === null && result.signal ? `signal ${result.signal}` : `exit ${result.status}`;
+}
+
+/** Longest stretch of `text` starting at `at` that is a substring of one of `forms`. */
+function longestRunAt(text: string, at: number, forms: string[]): number {
+  let best = 0;
+  for (const form of forms) {
+    for (let start = form.indexOf(text[at]!); start >= 0; start = form.indexOf(text[at]!, start + 1)) {
+      let length = 1;
+      while (at + length < text.length && start + length < form.length && text[at + length] === form[start + length]) length++;
+      if (length > best) best = length;
+    }
+  }
+  return best;
+}
+
+/** Index where trailing whitespace and ANSI CSI sequences (ESC [ params letter) begin; one linear scan from the end. */
+function endOfContent(text: string): number {
+  let end = text.length;
+  for (;;) {
+    if (end > 0 && /\s/.test(text[end - 1]!)) {
+      end--;
+      continue;
+    }
+    const letter = end > 0 ? text[end - 1]! : "";
+    if (/[A-Za-z]/.test(letter)) {
+      let start = end - 2;
+      while (start >= 0 && /[0-9;?]/.test(text[start]!)) start--;
+      if (start >= 1 && text[start] === "[" && text[start - 1] === "\x1b") {
+        end = start - 1;
+        continue;
+      }
+    }
+    return end;
+  }
+}
+
+/**
+ * Replaces, with one [redacted] per maximal stretch: full copies of the secret (also JSON-escaped), any run of
+ * MIN_SECRET_RUN or more characters that is part of it, a cut-off start of it at the very end of the output (even
+ * followed by whitespace or ANSI colour resets), and a copy split across lines. Matching runs on the output with
+ * line breaks removed; an index map takes each match back to the original text, line breaks inside it included.
+ */
+export function redact(output: string | null | undefined, secret: string | undefined): string {
   const text = output ?? "";
   if (!secret) return text;
-  const whole = text.split(secret).join("[redacted]");
-  for (let length = Math.min(secret.length - 1, whole.length); length >= MIN_SECRET_PREFIX; length--) {
-    if (whole.endsWith(secret.slice(0, length))) return `${whole.slice(0, whole.length - length)}[redacted]`;
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  const forms = escaped === secret ? [secret] : [secret, escaped];
+
+  const kept: string[] = [];
+  const origin: number[] = []; // flat index -> index in text
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\r" || text[i] === "\n") continue;
+    kept.push(text[i]!);
+    origin.push(i);
   }
-  return whole;
+  const flat = kept.join("");
+
+  const found: Array<[number, number]> = []; // [start, end) in flat
+  for (const form of forms) {
+    for (let at = flat.indexOf(form); at >= 0; at = flat.indexOf(form, at + form.length)) found.push([at, at + form.length]);
+  }
+  for (let at = 0; at < flat.length; ) {
+    const length = longestRunAt(flat, at, forms);
+    if (length >= MIN_SECRET_RUN) {
+      found.push([at, at + length]);
+      at += length;
+    } else {
+      at++;
+    }
+  }
+  const body = flat.slice(0, endOfContent(flat));
+  prefix: for (const form of forms) {
+    for (let length = Math.min(form.length - 1, body.length); length >= MIN_SECRET_PREFIX; length--) {
+      if (body.endsWith(form.slice(0, length))) {
+        found.push([body.length - length, body.length]);
+        break prefix;
+      }
+    }
+  }
+  if (found.length === 0) return text;
+
+  const spans = found
+    .map(([start, end]): [number, number] => [origin[start]!, origin[end - 1]! + 1])
+    .sort((x, y) => x[0] - y[0]);
+  const parts: string[] = [];
+  let copied = 0;
+  for (let i = 0; i < spans.length; ) {
+    const start = spans[i]![0];
+    let end = spans[i]![1];
+    for (i++; i < spans.length && spans[i]![0] <= end; i++) end = Math.max(end, spans[i]![1]);
+    parts.push(text.slice(copied, start), "[redacted]");
+    copied = end;
+  }
+  parts.push(text.slice(copied));
+  return parts.join("");
 }
 
 function wrangler(
@@ -305,7 +395,7 @@ function wrangler(
   if (result.status !== 0) {
     // A secret passed as `input` must never reach the terminal, even if wrangler were to echo it back.
     if (!options.interactive) process.stderr.write(redact(result.stderr, options.input));
-    throw new Error(`wrangler ${args.slice(0, 3).join(" ")} failed (exit ${result.status})`);
+    throw new Error(`wrangler ${args.slice(0, 3).join(" ")} failed (${failure(result)})`);
   }
   return result.stdout ?? "";
 }
@@ -380,7 +470,7 @@ function render(state: DeployState): void {
 
 function run(command: string, args: string[], cwd: string): void {
   const result = spawnSync(command, args, { cwd, stdio: "inherit" });
-  if (result.status !== 0) throw new Error(`${command} ${args.join(" ")} failed (exit ${result.status})`);
+  if (result.status !== 0) throw new Error(`${command} ${args.join(" ")} failed (${failure(result)})`);
 }
 
 /**
@@ -744,7 +834,7 @@ function putSecret(name: string, value: string): void {
 
 /**
  * Stores a generated secret through wrangler's stdin. The thrown message names the secret, never the value: it is
- * built here, and wrangler() redacts the value from any stderr it forwards.
+ * built here. wrangler() withholds its stderr on spawn errors and redacts the value from it on non-zero exits.
  */
 function putGenerated(name: string, value: string): void {
   try {
