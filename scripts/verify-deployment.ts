@@ -428,7 +428,9 @@ function readState(path: string): SavedState | { unreadable: string } {
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { unreadable: "not a JSON object" };
   const state = parsed as SavedState;
-  if ("origin" in state && typeof state.origin !== "string") return { unreadable: "origin is not a string" };
+  // Present but not a non-empty string is unreadable: an empty "" must not pass for "no saved origin".
+  // The tests pin one reason for both, so the empty string shares "origin is not a string".
+  if ("origin" in state && (typeof state.origin !== "string" || state.origin === "")) return { unreadable: "origin is not a string" };
   return state;
 }
 
