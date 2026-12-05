@@ -2670,6 +2670,8 @@ describe("verify() marks authentication refusals of a just-set secret as authFai
 
   /** verify() against the stand-in Worker, with `answer` overriding the answer to any request it names (undefined = pass through). */
   async function checksWith(answer: (request: Req) => Answer | undefined, behaviour: Partial<Behaviour> = {}) {
+    // A test may call this twice; a second spyOn would return the first spy and `real` would be the mock itself.
+    vi.restoreAllMocks();
     const origin = await startWorker({ proxyOpen: false, ...behaviour });
     const real = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {

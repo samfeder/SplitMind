@@ -6288,7 +6288,7 @@ describe("verify retries only on auth-class failures (#221 item 5)", { timeout: 
   const storedAdminToken = () => readAccount().secretValues.OOMOL_CONNECT_ADMIN_TOKEN!.replace(/\n$/, "");
 
   /** Run 1 stands: no retry was announced or run, one admin-token request to create the temporary token, run 1's summary is final. */
-  function expectNoRetry(result: ReturnType<typeof run>, failed: number): void {
+  function expectNoRetry(result: ReturnType<typeof run>, failed: number, deletes = 1): void {
     expect(result.status, result.stdout + result.stderr).toBe(1);
     // Secrets were put this run, so today's retry conditions hold; only the kind of failure keeps it from retrying.
     expect(readAccount().calls.some((call) => call.startsWith("secret put")), "secrets were put this run").toBe(true);
@@ -6297,7 +6297,7 @@ describe("verify retries only on auth-class failures (#221 item 5)", { timeout: 
     expect(result.stdout).not.toContain("==> Verify (second run)");
     expect(result.stdout).not.toMatch(FIRST_RUN_SUMMARY);
     expect(tokenPosts(), "exactly one POST /api/runtime-tokens").toBe(1);
-    expect(requests().filter((request) => request.method === "DELETE"), "one temporary token deleted").toHaveLength(1);
+    expect(requests().filter((request) => request.method === "DELETE"), "temporary tokens deleted (none exists when the create failed)").toHaveLength(deletes);
     // Run 1's own summary is the final summary, and its lines are printed once.
     expect(matches(result.stdout, /^\d+ of \d+ checks failed\.$/)).toHaveLength(1);
     expect(result.stdout).toMatch(new RegExp(`^${failed} of \\d+ checks failed\\.$`, "m"));
@@ -6351,7 +6351,7 @@ describe("verify retries only on auth-class failures (#221 item 5)", { timeout: 
     it("the admin create answering 401 plus a missing CSP: not retried either", () => {
       const result = run({ ...INTERACTIVE, ...FAST, FAKE_FLAKY_AUTH: "POST /api/runtime-tokens:1", ...NO_CSP });
 
-      expectNoRetry(result, 2);
+      expectNoRetry(result, 2, 0);
       expect(result.stdout).toMatch(CSP_FAIL_LINE);
       expect(result.stdout).toMatch(/^FAIL {2}create a temporary runtime token \(admin token accepted\) {2}\(401 unauthorized; is this the admin token, not the encryption key\?\)$/m);
     });
