@@ -3857,36 +3857,83 @@ describe("deploy sends the admin token only to a target of this deploy (#204)", 
       const noToken = () =>
         setAccount({ ...readAccount(), secrets: [ADMIN, KEY], secretValues: { [ADMIN]: adminToken, [KEY]: encryptionKey } });
 
-      for (const loopback of ["http://127.0.0.1:8787"]) {
-        it(`${loopback}, not a target: the skip line, not 'verify cannot run'; exit 0, nothing carries a token (#235)`, () => {
-          saveOrigin(loopback);
-          noToken();
+      const loopback = "http://127.0.0.1:8787";
 
-          const result = run({ ...INTERACTIVE });
+      // #1501 S2: the skip line's parenthetical says "a local server" for a loopback origin; nothing else in the line changes.
+      const LOCAL_SKIP_LINE = (origin: string) =>
+        `${SKIP_PREFIX} If ${origin} is right (a local server), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
 
-          expect(result.status, result.stdout + result.stderr).toBe(0);
-          expect(result.stdout).toContain(SKIP_LINE(loopback));
-          expect(result.stdout).not.toContain("verify cannot run");
-          expect(result.stdout).not.toContain("==> Verify");
-          expect(result.stderr).toBe("");
-          expect(requests().filter((request) => request.auth !== "")).toEqual([]);
-        });
+      it(`${loopback}, not a target: the skip line saying '(a local server)', not 'verify cannot run'; exit 0, nothing carries a token (#235, #1501)`, () => {
+        saveOrigin(loopback);
+        noToken();
 
-        it(`${loopback}, a target of this deploy: the run-verify line, not 'verify cannot run' (#235)`, () => {
-          saveOrigin(loopback);
-          noToken();
+        const result = run({ ...INTERACTIVE });
 
-          const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, loopback) });
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(LOCAL_SKIP_LINE(loopback));
+        expect(result.stdout).not.toContain("a custom domain routed in the dashboard");
+        expect(result.stdout).not.toContain("verify cannot run");
+        expect(result.stdout).not.toContain("==> Verify");
+        expect(result.stderr).toBe("");
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+      });
 
-          expect(result.status, result.stdout + result.stderr).toBe(0);
-          expect(result.stdout).toContain(RUN_LINE);
-          expect(result.stdout).not.toContain("verify cannot run");
-          expect(result.stdout).not.toContain(SKIP_PREFIX);
-          expect(result.stdout).not.toContain("==> Verify");
-          expect(result.stderr).toBe("");
-          expect(requests().filter((request) => request.auth !== "")).toEqual([]);
-        });
-      }
+      it(`${loopback}, a target of this deploy: the run-verify line, not 'verify cannot run' (#235)`, () => {
+        saveOrigin(loopback);
+        noToken();
+
+        const result = run({ ...INTERACTIVE, ...targets(WORKERS_DEV, loopback) });
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(RUN_LINE);
+        expect(result.stdout).not.toContain("verify cannot run");
+        expect(result.stdout).not.toContain(SKIP_PREFIX);
+        expect(result.stdout).not.toContain("==> Verify");
+        expect(result.stderr).toBe("");
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+      });
+
+      // #1501 A2 controls: only a loopback origin changes the wording.
+      it("control: a non-loopback custom-domain origin that is not a target keeps '(a custom domain routed in the dashboard)' (#1501)", () => {
+        saveOrigin(TYPO);
+        noToken();
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(SKIP_LINE(TYPO));
+        expect(result.stdout).toContain("(a custom domain routed in the dashboard)");
+        expect(result.stdout).not.toContain("a local server");
+        expect(result.stderr).toBe("");
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+      });
+
+      it("control: a hostname that merely starts with 127.0.0.1 is not loopback and keeps the custom-domain wording (#1501)", () => {
+        const lookalike = "https://127.0.0.1.example";
+        saveOrigin(lookalike);
+        noToken();
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stdout + result.stderr).toBe(0);
+        expect(result.stdout).toContain(SKIP_LINE(lookalike));
+        expect(result.stdout).not.toContain("a local server");
+      });
+
+      // #1501 N3: deploy's template-value gate rejects `[` and `]`, so a saved [::1] origin is refused earlier (exit 1), before
+      // verify or any skip line. The gate deliberately excludes the brackets; this pins that it does.
+      it("a saved http://[::1]:8787 origin is refused by the template-value gate: exit 1, nothing carries a token (#1501)", () => {
+        saveOrigin("http://[::1]:8787");
+        noToken();
+
+        const result = run({ ...INTERACTIVE });
+
+        expect(result.status, result.stdout + result.stderr).toBe(1);
+        expect(result.stderr).toContain("unsafe value for <public-origin>");
+        expect(result.stdout).not.toContain(SKIP_PREFIX);
+        expect(result.stdout).not.toContain("==> Verify");
+        expect(requests().filter((request) => request.auth !== "")).toEqual([]);
+      });
 
       it("control: a non-canonical origin (trailing slash) still gets 'verify cannot run' (#235)", () => {
         saveOrigin("https://x.example/");
