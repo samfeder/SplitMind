@@ -4176,6 +4176,18 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
 
   /** How many times verify ran: it creates one temporary runtime token per run. */
   const verifyRuns = () => requests().filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens").length;
+  /**
+   * Milliseconds from the first verify run's last request (its DELETE of the temporary runtime token, the final request
+   * of a run) to the next logged request, which is the second run's first one. Verify makes about ten requests before
+   * its token POST, so the POST is not the second run's start.
+   */
+  function gapBetweenRuns(): number {
+    const all = requests();
+    const lastOfFirst = all.findIndex((request) => request.method === "DELETE");
+    expect(lastOfFirst, "the first run's DELETE was logged").toBeGreaterThan(-1);
+    expect(all[lastOfFirst + 1], "a request from the second run follows").toBeDefined();
+    return all[lastOfFirst + 1]!.ts - all[lastOfFirst]!.ts;
+  }
   const providerRequests = () => requests().filter((request) => request.method === "GET" && request.path === "/v1/providers");
 
   function storedAdminToken(): string {
@@ -4323,12 +4335,8 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
       const result = run({ ...INTERACTIVE, SPLITMIND_VERIFY_RETRY_MS: "1500", ...flaky(1) });
 
       expect(result.status, result.stderr).toBe(0);
-      const all = requests();
-      const runStarts = all.filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
-      expect(runStarts).toHaveLength(2);
-      // The last request of the first run is the DELETE that precedes the second run's token creation; the gap is the wait.
-      const beforeSecond = all.filter((request) => request.ts < runStarts[1]!.ts).at(-1)!;
-      expect(runStarts[1]!.ts - beforeSecond.ts).toBeGreaterThanOrEqual(1400);
+      expect(verifyRuns()).toBe(2);
+      expect(gapBetweenRuns()).toBeGreaterThanOrEqual(1400);
     });
 
     it("a retry wait of 0 does not slow the run down (no hidden default wait)", () => {
@@ -4337,10 +4345,8 @@ describe("SSH login hint and verify retry (#205)", { timeout: 60_000 }, () => {
 
       expect(result.status, result.stderr).toBe(0);
       expect(Date.now() - started).toBeLessThan(14_000);
-      const all = requests();
-      const runStarts = all.filter((request) => request.method === "POST" && request.path === "/api/runtime-tokens");
-      const beforeSecond = all.filter((request) => request.ts < runStarts[1]!.ts).at(-1)!;
-      expect(runStarts[1]!.ts - beforeSecond.ts).toBeLessThan(1000);
+      expect(verifyRuns()).toBe(2);
+      expect(gapBetweenRuns()).toBeLessThan(1000);
     });
 
     it("one secret put this run is enough: the admin token already set and in the env, the encryption key generated", () => {
