@@ -398,10 +398,10 @@ async function promptHidden(question: string): Promise<string> {
   });
 }
 
-/** True when an origin was given and deploy saved a different one (a trailing "/" does not count as different). */
+/** True when an origin was given and deploy saved a different one. Compared exactly: a trailing "/" is a difference. */
 export function originMismatch(given: string | undefined, saved: string | undefined): boolean {
   if (!given || !saved) return false;
-  return given.replace(/\/$/, "") !== saved.replace(/\/$/, "");
+  return given !== saved;
 }
 
 /** Asks a yes/no question on the terminal. Only "y" or "yes", in any case, is a yes; ^D, ^C and a closed stdin are no. */
@@ -416,15 +416,37 @@ async function confirm(question: string): Promise<boolean> {
   return ["y", "yes"].includes(answer.trim().toLowerCase());
 }
 
+type SavedState = { origin?: string; lastTargets?: unknown };
+
+/** Reads deploy's state file. A file that cannot be trusted comes back as a short reason, never its contents. */
+function readState(path: string): SavedState | { unreadable: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return { unreadable: "not valid JSON" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return { unreadable: "not a JSON object" };
+  const state = parsed as SavedState;
+  // Present but not a non-empty string is unreadable: an empty "" must not pass for "no saved origin".
+  // The tests pin one reason for both, so the empty string shares "origin is not a string".
+  if ("origin" in state && (typeof state.origin !== "string" || state.origin === "")) return { unreadable: "origin is not a string" };
+  return state;
+}
+
 async function main(): Promise<number> {
   const { values } = parseArgs({ options: { origin: { type: "string" }, "trust-origin": { type: "boolean" } } });
   const statePath = join(root, "splitmind.local.json");
-  const savedState = existsSync(statePath)
-    ? (JSON.parse(readFileSync(statePath, "utf8")) as { origin?: string; lastTargets?: unknown })
-    : undefined;
-  const saved = savedState?.origin?.replace(/\/$/, "");
+  const state = existsSync(statePath) ? readState(statePath) : undefined;
+  const unreadable = state && "unreadable" in state ? state.unreadable : undefined;
+  const savedState = state && !("unreadable" in state) ? state : undefined;
+  const saved = savedState?.origin;
   const origin = values.origin ?? saved;
   if (!origin) {
+    if (unreadable) {
+      console.error(`verify: splitmind.local.json is unreadable (${unreadable}); pass --origin <origin> or re-run npm run deploy`);
+      return 2;
+    }
     console.error("verify: pass --origin https://<host> (no path), or deploy first so splitmind.local.json has one");
     return 2;
   }
@@ -435,23 +457,25 @@ async function main(): Promise<number> {
   }
 
   // The admin token goes to whatever origin this run names, so an origin that is not this deploy's needs a yes first.
-  const bare = (url: string) => url.replace(/\/$/, "");
   if (!values["trust-origin"]) {
     // Present but not a list of strings counts as an empty list; only an absent field means state from an older deploy.
     const reported = savedState?.lastTargets;
     const lastTargets =
       reported === undefined ? undefined : Array.isArray(reported) && reported.every((item) => typeof item === "string") ? (reported as string[]) : [];
-    const isTarget = lastTargets?.some((target) => bare(target) === bare(origin)) ?? false;
+    const isTarget = lastTargets?.includes(origin) ?? false;
     let refusal: string | undefined;
     let question: string | undefined;
     if (isTarget) {
       // The last deploy reported it as one of its targets: nothing to ask, even if it is not the saved origin.
+    } else if (unreadable) {
+      refusal = `verify: splitmind.local.json is unreadable (${unreadable}), so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
+      question = `Send the admin token to ${origin}? splitmind.local.json is unreadable, so it cannot be checked against deploy's origin. [y/N] `;
     } else if (originMismatch(values.origin, saved)) {
       refusal = `verify: --origin ${origin} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
       question = `Send the admin token to ${origin}? It is not the origin saved by deploy (${saved}). [y/N] `;
-    } else if (lastTargets && saved === bare(origin)) {
+    } else if (lastTargets) {
       const listed = lastTargets.join(", ") || "none";
-      refusal = `verify: ${origin} was not among the last deploy's targets (${listed}); pass --origin <host> or --trust-origin`;
+      refusal = `verify: ${origin} was not among the last deploy's targets (${listed}); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`;
       question = `Send the admin token to ${origin}? The last deploy did not report it as one of its targets (${listed}). [y/N] `;
     }
     if (refusal && question) {
