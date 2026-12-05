@@ -103,6 +103,8 @@ export async function request(
     // A token-bearing request never follows a redirect (#1513): a 3xx is returned as-is and its Location is not requested.
     redirect: "manual",
   });
+  // A 3xx supplies no body: a crafted redirect body must not satisfy a check (#1513).
+  if (isRedirect(response.status)) return { status: response.status, text: "", json: undefined, headers: response.headers };
   const text = await response.text();
   let json: Envelope | undefined;
   try {
@@ -125,6 +127,7 @@ export async function callTool(origin: string, token: string, name: string, args
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
     redirect: "manual",
   });
+  if (isRedirect(response.status)) return { status: response.status, result: undefined };
   const text = await response.text();
   const payload = text.trimStart().startsWith("{")
     ? text
@@ -203,7 +206,7 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
   const csp = setup.headers.get("content-security-policy") ?? "";
   check(
     "the setup page has a strict Content-Security-Policy",
-    csp.includes("frame-ancestors 'none'") && csp.includes("script-src 'self'"),
+    setup.status === 200 && csp.includes("frame-ancestors 'none'") && csp.includes("script-src 'self'"),
     csp ? csp : "no Content-Security-Policy header",
   );
   const privacy = await request(origin, "GET", "/privacy/");
