@@ -6059,6 +6059,38 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
     });
   });
 
+  describe("#223 A8: the template gate does not echo a saved origin's userinfo", () => {
+    it("a saved origin with userinfo: non-zero exit, 'unsafe value' names it masked, the password appears nowhere", () => {
+      saveOrigin("https://u:pw-x@x.example");
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stdout + result.stderr).not.toBe(0);
+      expect(result.stderr).toContain('unsafe value for <public-origin>: "https://***@x.example"');
+      expect(result.stdout + result.stderr).not.toContain("pw-x");
+    });
+
+    it("with a raw ESC byte after the host: still masked, and the ESC is JSON-escaped", () => {
+      saveOrigin("https://u:pw-x@x.example\u001b[31m");
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stdout + result.stderr).not.toBe(0);
+      expect(result.stderr).toContain('unsafe value for <public-origin>: "https://***@x.example\\u001b[31m"');
+      expect(result.stdout + result.stderr).not.toContain("pw-x");
+      expect(result.stdout + result.stderr).not.toContain(String.fromCharCode(27));
+    });
+
+    it("control: a saved origin without userinfo that the gate refuses is named as it is", () => {
+      saveOrigin("https://b.example?x");
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('unsafe value for <public-origin>: "https://b.example?x"');
+    });
+  });
+
   describe("A2: a saved origin that the flag check never saw is skipped before the verify step", () => {
     // Only origins made of characters the config renderer allows (letters, digits, _ . : / -) get this far: a saved origin
     // with userinfo, a query or a hash stops earlier, at the renderer's own check (see the last test of this block).
@@ -7011,5 +7043,40 @@ describe("shownOrigin: naming an origin in a message (#223 origin)", () => {
       expect(shown).not.toContain("\u001b");
       expect(shown).not.toContain("pw-4e7b2d");
     });
+  });
+});
+
+// #223 item 1 (addendum): the masking step on its own. Reached through `import * as`.
+describe("maskUserinfo: the *** masking without the quoting (#223 origin)", () => {
+  const maskUserinfo = (value: string): string => {
+    const fn = (deployModule as Record<string, unknown>).maskUserinfo;
+    if (typeof fn !== "function") throw new Error("#1535: scripts/deploy.ts does not export a function named maskUserinfo");
+    return (fn as (value: string) => string)(value);
+  };
+
+  const MASKED: [string, string][] = [
+    ["https://a@b.example", "https://***@b.example"],
+    ["https://u:pw-x@x.example", "https://***@x.example"],
+    ["https://a@b@c.example", "https://***@c.example"],
+    ["https://a:p@ss@b.example/x@y", "https://***@b.example/x@y"],
+    ["https://user:pw@b.example/path?q=1#f", "https://***@b.example/path?q=1#f"],
+  ];
+  for (const [value, expected] of MASKED) {
+    it(`${value} is masked to ${expected}`, () => {
+      expect(maskUserinfo(value)).toBe(expected);
+    });
+  }
+
+  it("a value with no :// is unchanged", () => {
+    for (const value of ["x@y", "a@b.example", "b.example", ""]) expect(maskUserinfo(value), value).toBe(value);
+  });
+
+  it("a value with no userinfo is unchanged", () => {
+    for (const value of ["https://b.example", "https://b.example/x@y", "http://127.0.0.1:8787"]) expect(maskUserinfo(value), value).toBe(value);
+  });
+
+  it("it never quotes: a space or control character outside the userinfo is returned as it is", () => {
+    expect(maskUserinfo("https://b.example x")).toBe("https://b.example x");
+    expect(maskUserinfo("https://u:pw@x.example\u001b[31m")).toBe("https://***@x.example\u001b[31m");
   });
 });
