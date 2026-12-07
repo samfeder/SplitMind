@@ -156,6 +156,13 @@ npm dependencies run with the same access as SplitMind's own.
 have the encryption key and every stored credential. Review what you upgrade, and keep unused providers out of the
 allowlist.
 
+## Redacting wrangler output
+
+`npm run deploy` masks the admin token as `[redacted]` wherever it shows up in wrangler's output, including a run of 8
+or more characters of it. An admin token supplied through the environment should be random: use `npm run deploy` to
+generate one. With a low-entropy token, 8 or more characters of wrangler's own error text that also occur in the token
+are masked as `[redacted]`, which can hide the error.
+
 ## Operator checklist
 
 - [ ] **Cloudflare sign-in.** Turn on 2FA with hardware security keys for every member of the account, and keep a

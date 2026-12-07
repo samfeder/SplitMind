@@ -109,6 +109,34 @@ export interface RenderValues {
   origin: string;
 }
 
+/**
+ * Hides userinfo in a value that holds "://": the authority's text up to and including its last "@" becomes "***@".
+ * A value without "://" is returned unchanged.
+ */
+export function maskUserinfo(value: string): string {
+  const scheme = value.indexOf("://");
+  if (scheme < 0) return value;
+  const authorityStart = scheme + 3;
+  let authorityEnd = authorityStart;
+  while (authorityEnd < value.length && !"/?#".includes(value[authorityEnd]!)) authorityEnd++;
+  const at = value.lastIndexOf("@", authorityEnd - 1);
+  if (at < authorityStart) return value;
+  return `${value.slice(0, authorityStart)}***@${value.slice(at + 1)}`;
+}
+
+/** JSON-quotes a value, then writes each UTF-16 code unit outside 0x20-0x7e as \u plus 4 lower-case hex digits. */
+export function quoted(value: string): string {
+  // oxlint-disable-next-line no-control-regex -- matching every non-printable code unit is the point
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** An origin-like value for a message: userinfo masked, quoted when it holds control, non-ASCII or space characters. */
+export function shownOrigin(value: string): string {
+  const masked = maskUserinfo(value);
+  // oxlint-disable-next-line no-control-regex -- detecting control and non-printable characters is the point
+  return /[\x00-\x1f\x7f-\uffff\s]/.test(masked) ? quoted(masked) : masked;
+}
+
 /** Fills the template's <placeholders>. Throws if any placeholder is left, so a half-rendered config never deploys. */
 export function renderTemplate(template: string, values: RenderValues): string {
   const replacements: Record<string, string> = {
@@ -121,7 +149,7 @@ export function renderTemplate(template: string, values: RenderValues): string {
   };
   let rendered = template;
   for (const [placeholder, value] of Object.entries(replacements)) {
-    if (!/^[\w.:/-]*$/.test(value)) throw new Error(`unsafe value for ${placeholder}: ${JSON.stringify(value)}`);
+    if (!/^[\w.:/-]*$/.test(value)) throw new Error(`unsafe value for ${placeholder}: ${quoted(maskUserinfo(value))}`);
     rendered = rendered.replaceAll(`"${placeholder}"`, JSON.stringify(value));
   }
   const left = stripComments(rendered).match(/"<[a-z0-9-]+>"/g);
@@ -308,11 +336,33 @@ function endOfContent(text: string): number {
   }
 }
 
+/** Index where one trailing incomplete escape (a lone ESC, or ESC [ params with no final letter) begins, else `end`. */
+function withoutIncompleteEscape(text: string, end: number): number {
+  if (end > 0 && text[end - 1] === "\x1b") return end - 1;
+  let start = end - 1;
+  while (start >= 0 && /[0-9;?]/.test(text[start]!)) start--;
+  if (start >= 1 && text[start] === "[" && text[start - 1] === "\x1b") return start - 1;
+  return end;
+}
+
+/**
+ * The ends of `flat` where a cut-off start of the secret may sit: the raw end, the end after trailing whitespace and
+ * complete CSI sequences, and that end again after one trailing incomplete escape is removed. Each costs one scan.
+ */
+function candidateEnds(flat: string): number[] {
+  const stripped = endOfContent(flat);
+  const ends = [flat.length, stripped];
+  const uncut = withoutIncompleteEscape(flat, stripped);
+  if (uncut !== stripped) ends.push(endOfContent(flat.slice(0, uncut)));
+  return ends;
+}
+
 /**
  * Replaces, with one [redacted] per maximal stretch: full copies of the secret (also JSON-escaped), any run of
  * MIN_SECRET_RUN or more characters that is part of it, a cut-off start of it at the very end of the output (even
- * followed by whitespace or ANSI colour resets), and a copy split across lines. Matching runs on the output with
- * line breaks removed; an index map takes each match back to the original text, line breaks inside it included.
+ * followed by whitespace or ANSI CSI sequences, complete or cut off), and a copy split across lines. Matching runs
+ * on the output with line breaks removed; an index map takes each match back to the original text, line breaks
+ * inside it included.
  */
 export function redact(output: string | null | undefined, secret: string | undefined): string {
   const text = output ?? "";
@@ -342,12 +392,14 @@ export function redact(output: string | null | undefined, secret: string | undef
       at++;
     }
   }
-  const body = flat.slice(0, endOfContent(flat));
-  prefix: for (const form of forms) {
-    for (let length = Math.min(form.length - 1, body.length); length >= MIN_SECRET_PREFIX; length--) {
-      if (body.endsWith(form.slice(0, length))) {
-        found.push([body.length - length, body.length]);
-        break prefix;
+  for (const end of candidateEnds(flat)) {
+    const body = flat.slice(0, end);
+    for (const form of forms) {
+      for (let length = Math.min(form.length - 1, body.length); length >= MIN_SECRET_PREFIX; length--) {
+        if (body.endsWith(form.slice(0, length))) {
+          found.push([body.length - length, body.length]);
+          break;
+        }
       }
     }
   }
@@ -893,7 +945,7 @@ async function main(): Promise<number> {
   }
   const originError = values.origin === undefined ? undefined : originProblem(values.origin, { loopbackHttp: false });
   if (originError) {
-    console.error(`deploy: --origin ${values.origin}: ${originError}`);
+    console.error(`deploy: --origin ${shownOrigin(values.origin ?? "")}: ${originError}`);
     return 2;
   }
 
@@ -1006,11 +1058,11 @@ async function main(): Promise<number> {
   // custom domain is never among the targets here (a test pins the wrangler version; see tests/deploy.test.ts).
   const targets = lastRecord?.targets ?? [];
   const isTarget = targets.includes(state.origin);
-  const cannotVerifyLine = `==> Deployed, but verify cannot run against ${state.origin}; re-run npm run deploy -- --origin <an https origin>.`;
+  const cannotVerifyLine = `==> Deployed, but verify cannot run against ${shownOrigin(state.origin)}; re-run npm run deploy -- --origin <an https origin>.`;
   // The origin may not parse (the checks below refuse it); only a parsed http loopback host is "a local server".
   const originUrl = URL.canParse(state.origin) ? new URL(state.origin) : undefined;
   const originNote = originUrl && isLoopbackHttp(originUrl) ? "a local server" : "a custom domain routed in the dashboard";
-  const skippedLine = `==> Deployed, but verify did not run. If ${state.origin} is right (${originNote}), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
+  const skippedLine = `==> Deployed, but verify did not run. If ${shownOrigin(state.origin)} is right (${originNote}), run npm run verify and confirm it; if not, re-run npm run deploy -- --origin <the right origin>.`;
   // A non-canonical loopback spelling never reaches the skip line: originProblem sends it to the "verify cannot run" line first.
   if (!adminToken) {
     if (originProblem(state.origin, { loopbackHttp: true })) {
@@ -1022,13 +1074,13 @@ async function main(): Promise<number> {
   }
   const verifyOriginError = originProblem(state.origin, { loopbackHttp: false });
   if (verifyOriginError) {
-    console.error(`deploy: not running verify against ${state.origin}: ${verifyOriginError}`);
+    console.error(`deploy: not running verify against ${shownOrigin(state.origin)}: ${verifyOriginError}`);
     console.log(cannotVerifyLine);
     return 0;
   }
   if (!isTarget) {
     console.error(
-      `deploy: not running verify: ${state.origin} is not among this deploy's targets (${targets.join(", ") || "none reported"})`,
+      `deploy: not running verify: ${shownOrigin(state.origin)} is not among this deploy's targets (${targets.map(shownOrigin).join(", ") || "none reported"})`,
     );
     console.log(skippedLine);
     return 0;
