@@ -3665,7 +3665,6 @@ describe("sameOriginUrl and request refuse a URL that leaves the origin (#1506 G
 
     expect(source).toContain("export function sameOriginUrl");
     expect(source).not.toContain("fetch(new URL(");
-    expect(source.match(/sameOriginUrl\(/g)?.length ?? 0).toBeGreaterThanOrEqual(4); // its definition and request, callTool, formPost
   });
 });
 
@@ -4205,5 +4204,332 @@ describe("a token-bearing fetch never follows a redirect (#1513)", () => {
     expect(request).toContain('redirect: "manual"');
     expect(callTool).toContain('redirect: "manual"');
     expect(source).toContain("export async function callTool(");
+  });
+});
+
+// #1527 (#243, #241): a 3xx is named the same way by every check that prints it, its body is cancelled rather than left open,
+// formPost never follows a redirect, and every fetch helper refuses an opaque origin before any fetch. These are behaviour
+// tests: new exports are reached through the module namespace so a missing one fails only these tests.
+describe("3xx handling and opaque origins in verify's fetch helpers and checks (#1527)", () => {
+  type Who = "none" | "admin" | "runtime";
+  type Req = { method: string; path: string; who: Who };
+  type RequestFn = (origin: string, method: string, path: string, token?: string, body?: unknown) => Promise<{ status: number; json?: unknown }>;
+  type CallToolFn = (origin: string, token: string, name: string, args: unknown) => Promise<{ status: number; result?: unknown }>;
+  type FormPostFn = (origin: string, path: string, fields: Record<string, string>) => Promise<{ status: number; json: unknown }>;
+  const REDIRECTED = "redirect, not followed";
+  const OPAQUE = "refusing to send: the origin is not an http(s) origin";
+  const NOTION = { service: "notion", connectionName: "notion_a", default: false, profile: { accountId: "bot-A" } };
+  const servers: Server[] = [];
+  const sockets = new Set<import("node:net").Socket>();
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const socket of sockets) socket.destroy();
+    sockets.clear();
+    await Promise.all(servers.splice(0).map((each) => new Promise((done) => each.close(done))));
+  });
+
+  async function listen(handler: (req: IncomingMessage, res: ServerResponse) => void): Promise<string> {
+    const each = createServer(handler);
+    each.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    servers.push(each);
+    await new Promise<void>((done) => each.listen(0, "127.0.0.1", done));
+    return `http://127.0.0.1:${(each.address() as AddressInfo).port}`;
+  }
+
+  /** verify() against the stand-in Worker; the requests `redirected` names get a bodiless `status` answer instead. */
+  async function checksWith(redirected: (request: Req) => number | undefined, connections: object[] = []) {
+    vi.restoreAllMocks();
+    const origin = await startWorker({ proxyOpen: false, connections: connections as never });
+    const real = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const header = new Headers(init?.headers).get("authorization");
+      const who: Who = header === `Bearer ${ADMIN}` ? "admin" : header === `Bearer ${RUNTIME}` ? "runtime" : "none";
+      const url = new URL(String(input instanceof Request ? input.url : input));
+      const status = redirected({ method: init?.method ?? "GET", path: url.pathname, who });
+      if (status === undefined) return real(input, init);
+      return new Response(null, { status });
+    });
+    return verifyDeployment(origin, ADMIN);
+  }
+
+  const detailOf = (checks: Awaited<ReturnType<typeof checksWith>>, name: string) => {
+    const found = checks.find((check) => check.name === name);
+    expect(found, `no check named ${name}`).toBeDefined();
+    return found!;
+  };
+
+  const UNNAMED = "unnamed notion write is refused (MCP execute_action, no connectionName)";
+  const NAMED = 'notion write to connectionName "default" is refused';
+
+  describe("the MCP write checks name a 3xx (A1, #243)", () => {
+    for (const status of [301, 307, 308]) {
+      it(`/mcp tools/call answering ${status}: both write checks fail with '${status} ${REDIRECTED}', not 'no result'`, async () => {
+        const checks = await checksWith((r) => (r.who === "runtime" && r.path === "/mcp" ? status : undefined), [NOTION]);
+
+        for (const name of [UNNAMED, NAMED]) {
+          const check = detailOf(checks, name);
+          expect(check.ok, name).toBe(false);
+          expect(check.detail, name).toBe(`${status} ${REDIRECTED}`);
+          expect(check.detail, name).not.toContain("no result");
+        }
+      });
+    }
+
+    it("control: a 200 whose body has no structured result still prints 'no result' (non-3xx output unchanged)", async () => {
+      const origin = await startWorker({ proxyOpen: false, connections: [NOTION] as never });
+      const real = globalThis.fetch;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = new URL(String(input instanceof Request ? input.url : input));
+        const bearer = new Headers(init?.headers).get("authorization") === `Bearer ${RUNTIME}`;
+        if (bearer && url.pathname === "/mcp") return new Response("not json", { status: 200 });
+        return real(input, init);
+      });
+
+      const checks = await verifyDeployment(origin, ADMIN);
+
+      expect(detailOf(checks, UNNAMED).detail).toBe("no result");
+      expect(detailOf(checks, NAMED).detail).toBe("no result");
+    });
+
+    it("control: a real ok:false result still prints ok=false and its code", async () => {
+      const origin = await startWorker({ proxyOpen: false, connections: [NOTION] as never });
+
+      const checks = await verifyDeployment(origin, ADMIN);
+
+      expect(detailOf(checks, UNNAMED).detail).toBe("ok=false connection_required");
+      expect(detailOf(checks, NAMED).detail).toBe("ok=false connection_not_found");
+    });
+  });
+
+  describe("the /api/connections check names a 3xx (A2, #243)", () => {
+    for (const status of [301, 302, 308]) {
+      it(`/api/connections answering ${status}: every 'no default <service> connection' check fails with '${status} ${REDIRECTED}', not 'connection(s)'`, async () => {
+        const checks = await checksWith((r) => (r.who === "admin" && r.path === "/api/connections" ? status : undefined));
+
+        const bad = checks.filter((check) => !check.ok);
+        expect(bad.length).toBeGreaterThan(0);
+        for (const check of bad) {
+          expect(check.name).toMatch(/^no default \w+ connection$/);
+          expect(check.detail, check.name).toBe(`${status} ${REDIRECTED}`);
+          expect(check.detail, check.name).not.toContain("connection(s)");
+        }
+      });
+    }
+
+    it("control: a 200 list still prints its count and names", async () => {
+      const origin = await startWorker({ proxyOpen: false, connections: [NOTION] as never });
+
+      const checks = await verifyDeployment(origin, ADMIN);
+
+      expect(detailOf(checks, "no default notion connection").detail).toBe("200 1 connection(s): [notion_a]");
+      expect(detailOf(checks, "no default gmail connection").detail).toBe("200 0 connection(s): []");
+    });
+  });
+
+  describe("the setup, privacy, discovery and register checks name a 3xx (A3, #243)", () => {
+    const SETUP = "the account setup page is served at /setup/";
+    const PRIVACY = "the privacy policy is served at /privacy/";
+    const DISCOVERY = "OAuth discovery names this origin as issuer";
+    const REGISTER = "a client with a non-Claude redirect URI can't register";
+
+    it("/setup/ answering 301: the page check fails with '301 redirect, not followed'", async () => {
+      const checks = await checksWith((r) => (r.path === "/setup/" ? 301 : undefined));
+
+      expect(detailOf(checks, SETUP).ok).toBe(false);
+      expect(detailOf(checks, SETUP).detail).toBe(`301 ${REDIRECTED}`);
+    });
+
+    it("/privacy/ answering 301: the page check fails with '301 redirect, not followed'", async () => {
+      const checks = await checksWith((r) => (r.path === "/privacy/" ? 301 : undefined));
+
+      expect(detailOf(checks, PRIVACY).ok).toBe(false);
+      expect(detailOf(checks, PRIVACY).detail).toBe(`301 ${REDIRECTED}`);
+    });
+
+    it("/.well-known/oauth-authorization-server answering 301: the check fails with '301 redirect, not followed' and no issuer=", async () => {
+      const checks = await checksWith((r) => (r.path === "/.well-known/oauth-authorization-server" ? 301 : undefined));
+
+      expect(detailOf(checks, DISCOVERY).ok).toBe(false);
+      expect(detailOf(checks, DISCOVERY).detail).toBe(`301 ${REDIRECTED}`);
+      expect(detailOf(checks, DISCOVERY).detail).not.toContain("issuer=");
+    });
+
+    it("/oauth/mcp/register answering 302: the refusal check fails with '302 redirect, not followed'", async () => {
+      const checks = await checksWith((r) => (r.path === "/oauth/mcp/register" ? 302 : undefined));
+
+      expect(detailOf(checks, REGISTER).ok).toBe(false);
+      expect(detailOf(checks, REGISTER).detail).toBe(`302 ${REDIRECTED}`);
+    });
+
+    it("/oauth/mcp/token answering 307: both token-endpoint checks fail with '307 redirect, not followed'", async () => {
+      const checks = await checksWith((r) => (r.path === "/oauth/mcp/token" ? 307 : undefined));
+
+      for (const name of ["the token endpoint refuses a client assertion", "the token endpoint reaches the OAuth library for an unknown client"]) {
+        expect(detailOf(checks, name).ok, name).toBe(false);
+        expect(detailOf(checks, name).detail, name).toBe(`307 ${REDIRECTED}`);
+      }
+    });
+
+    it("a 3xx on these endpoints changes only their own checks: pass/fail of every other check is as on a clean run", async () => {
+      const checks = await checksWith((r) => (["/setup/", "/privacy/", "/oauth/mcp/register", "/oauth/mcp/token"].includes(r.path) ? 301 : undefined));
+
+      expect(checks.filter((check) => !check.ok).map((check) => check.name)).toEqual([
+        SETUP,
+        "the setup page has a strict Content-Security-Policy",
+        PRIVACY,
+        REGISTER,
+        "the token endpoint refuses a client assertion",
+        "the token endpoint reaches the OAuth library for an unknown client",
+      ]);
+    });
+
+    it("control: non-3xx output is unchanged (404 setup/privacy print the bare status, discovery keeps issuer=)", async () => {
+      const notFound = await checksWith((r) => (r.path === "/setup/" || r.path === "/privacy/" ? 404 : undefined));
+      expect(detailOf(notFound, SETUP).detail).toBe("404");
+      expect(detailOf(notFound, PRIVACY).detail).toBe("404");
+
+      vi.restoreAllMocks();
+      const origin = await startWorker({ proxyOpen: false });
+      const clean = await verifyDeployment(origin, ADMIN);
+      expect(detailOf(clean, SETUP).detail).toBe("200");
+      expect(detailOf(clean, PRIVACY).detail).toBe("200");
+      expect(detailOf(clean, DISCOVERY).detail).toBe(`200 issuer=${origin}`);
+      expect(detailOf(clean, REGISTER).detail).toBe("400 invalid_client_metadata");
+    });
+  });
+
+  describe("formPost does not follow a redirect (A4, #241)", () => {
+    for (const status of [301, 302, 303, 307, 308]) {
+      it(`answered ${status} with a Location on a second server: returns ${status}, json undefined, the second server gets 0 requests`, async () => {
+        const formPost = (verifyModule as Record<string, unknown>).formPost as FormPostFn | undefined;
+        if (typeof formPost !== "function") throw new Error("#1527: scripts/verify-deployment.ts does not export a function named formPost");
+        const atA: string[] = [];
+        const atB: string[] = [];
+        const b = await listen((req, res) => {
+          atB.push(`${req.method} ${req.url}`);
+          res.writeHead(200, { "content-type": "application/json" }).end('{"followed":true}');
+        });
+        const a = await listen((req, res) => {
+          atA.push(`${req.method} ${req.url}`);
+          res.writeHead(status, { location: `${b}/x`, "content-type": "application/json" }).end('{"error":"crafted"}');
+        });
+
+        const result = await formPost(a, "/oauth/mcp/token", { grant_type: "refresh_token" });
+
+        expect(result.status).toBe(status);
+        expect(result.json).toBeUndefined();
+        expect(atA).toEqual(["POST /oauth/mcp/token"]);
+        expect(atB).toEqual([]);
+      });
+    }
+
+    it("control: a 401 JSON answer still returns its status and parsed json", async () => {
+      const formPost = (verifyModule as Record<string, unknown>).formPost as FormPostFn | undefined;
+      if (typeof formPost !== "function") throw new Error("#1527: scripts/verify-deployment.ts does not export a function named formPost");
+      const origin = await listen((_req, res) => res.writeHead(401, { "content-type": "application/json" }).end('{"error":"invalid_client"}'));
+
+      const result = await formPost(origin, "/oauth/mcp/token", { a: "b" });
+
+      expect(result).toEqual({ status: 401, json: { error: "invalid_client" } });
+    });
+  });
+
+  describe("a 3xx body is cancelled, not left open (A5, #243)", () => {
+    /** A server whose 3xx never finishes: headers and one chunk, then silence. `closed` resolves when its socket closes. */
+    async function endless(status: number) {
+      let markClosed: () => void = () => undefined;
+      const closed = new Promise<void>((done) => (markClosed = done));
+      const origin = await listen((req, res) => {
+        req.resume();
+        res.on("close", markClosed);
+        res.writeHead(status, { location: "http://127.0.0.1:1/never", "content-type": "text/plain" });
+        res.write("partial");
+      });
+      return { origin, closed };
+    }
+    const within = <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
+      Promise.race([work, new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${what} did not return within ${ms} ms`)), ms))]);
+
+    const CALLS: [string, (origin: string) => Promise<{ status: number }>][] = [
+      ["request()", (origin) => exported<RequestFn>("request")(origin, "GET", "/x", "tok")],
+      ["callTool()", (origin) => exported<CallToolFn>("callTool")(origin, "tok", "execute_action", {})],
+      ["formPost()", (origin) => exported<FormPostFn>("formPost")(origin, "/x", { a: "b" })],
+    ];
+
+    for (const [label, call] of CALLS) {
+      it(`${label} on a 307 whose body never ends returns within 2 s with the 307`, async () => {
+        const { origin } = await endless(307);
+
+        const result = await within(call(origin), 2000, label);
+
+        expect(result.status).toBe(307);
+      });
+
+      it(`${label} on a 307 whose body never ends: the server sees the response closed within 2 s (the body was cancelled)`, async () => {
+        const { origin, closed } = await endless(307);
+
+        await within(call(origin), 2000, label);
+
+        await within(closed, 2000, "the server seeing the connection close");
+      });
+
+      it(`${label} cancels the 3xx body and swallows an error from cancel`, async () => {
+        let cancelled = false;
+        vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+          const body = new ReadableStream({
+            cancel() {
+              cancelled = true;
+              throw new Error("cancel failed");
+            },
+          });
+          return new Response(body, { status: 307, headers: { location: "http://127.0.0.1:1/never" } });
+        });
+
+        const result = await call("http://127.0.0.1:9");
+
+        expect(result.status).toBe(307);
+        expect(cancelled).toBe(true);
+      });
+    }
+  });
+
+  describe("every fetch helper refuses an opaque origin before any fetch (A6, #241)", () => {
+    for (const origin of ["data:,x", "file:///tmp/x", "foo:bar"]) {
+      const CASES: [string, (origin: string) => Promise<unknown>][] = [
+        ["request", (each) => exported<RequestFn>("request")(each, "GET", "/x", "tok")],
+        ["callTool", (each) => exported<CallToolFn>("callTool")(each, "tok", "execute_action", {})],
+        ["formPost", (each) => exported<FormPostFn>("formPost")(each, "/x", { a: "b" })],
+      ];
+      for (const [label, call] of CASES) {
+        it(`${label}(${origin}) rejects with the opaque-origin message and fetches 0 times`, async () => {
+          const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+          const error = await call(origin).then(
+            () => undefined,
+            (caught: unknown) => caught as Error,
+          );
+
+          expect(error, `${label} should have rejected`).toBeInstanceOf(Error);
+          expect(error!.message).toBe(OPAQUE);
+          expect(fetchSpy).toHaveBeenCalledTimes(0);
+        });
+      }
+    }
+
+    it("formPost against a path that leaves the origin rejects with the refusal and fetches 0 times", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+      const error = await exported<FormPostFn>("formPost")("https://splitmind.example", "//evil.example/x", { a: "b" }).then(
+        () => undefined,
+        (caught: unknown) => caught as Error,
+      );
+
+      expect(error!.message).toBe("refusing to send to https://evil.example: not https://splitmind.example");
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+    });
   });
 });

@@ -104,7 +104,10 @@ export async function request(
     redirect: "manual",
   });
   // A 3xx supplies no body: a crafted redirect body must not satisfy a check (#1513).
-  if (isRedirect(response.status)) return { status: response.status, text: "", json: undefined, headers: response.headers };
+  if (isRedirect(response.status)) {
+    await cancelBody(response);
+    return { status: response.status, text: "", json: undefined, headers: response.headers };
+  }
   const text = await response.text();
   let json: Envelope | undefined;
   try {
@@ -127,7 +130,10 @@ export async function callTool(origin: string, token: string, name: string, args
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
     redirect: "manual",
   });
-  if (isRedirect(response.status)) return { status: response.status, result: undefined };
+  if (isRedirect(response.status)) {
+    await cancelBody(response);
+    return { status: response.status, result: undefined };
+  }
   const text = await response.text();
   const payload = text.trimStart().startsWith("{")
     ? text
@@ -153,13 +159,32 @@ function isRedirect(status: number): boolean {
   return status >= 300 && status < 400;
 }
 
+/** Releases an unread 3xx body so a body that never ends cannot hold the connection open. */
+async function cancelBody(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Nothing to release; the 3xx is already the answer.
+  }
+}
+
+/** A check detail: a 3xx names the redirect, any other answer prints `normal`. */
+function detailOr(status: number, normal: string): string {
+  return isRedirect(status) ? `${status} redirect, not followed` : normal;
+}
+
+/** The detail for an MCP write check: a 3xx names the redirect instead of "no result". */
+function toolDetail(call: { status: number; result: Record<string, unknown> | undefined }): string {
+  return detailOr(call.status, toolError(call.result));
+}
+
 function describe(result: { status: number; json: Envelope | undefined; text: string }): string {
   if (isRedirect(result.status)) return `${result.status} redirect, not followed`;
   return `${result.status}${result.json?.errorCode ? ` ${result.json.errorCode}` : ""}`;
 }
 
 /** POSTs a form with no credential and reads the JSON answer. */
-async function formPost(
+export async function formPost(
   origin: string,
   path: string,
   fields: Record<string, string>,
@@ -168,7 +193,13 @@ async function formPost(
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(fields),
+    // No credential is sent, but a redirect is still never followed (#1527).
+    redirect: "manual",
   });
+  if (isRedirect(response.status)) {
+    await cancelBody(response);
+    return { status: response.status, json: undefined };
+  }
   const text = await response.text();
   try {
     return { status: response.status, json: JSON.parse(text) as Record<string, unknown> };
@@ -200,7 +231,7 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
   check("GET /health returns {\"ok\":true}", health.status === 200 && health.text.trim() === '{"ok":true}', describe(health));
 
   const setup = await request(origin, "GET", "/setup/");
-  check("the account setup page is served at /setup/", setup.status === 200 && setup.text.includes("Connect your accounts"), `${setup.status}`);
+  check("the account setup page is served at /setup/", setup.status === 200 && setup.text.includes("Connect your accounts"), detailOr(setup.status, `${setup.status}`));
   // Security headers from web/_headers (#79): the page that takes the admin token must not be frameable or load
   // anything but its own script.
   const csp = setup.headers.get("content-security-policy") ?? "";
@@ -210,11 +241,11 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     csp ? csp : "no Content-Security-Policy header",
   );
   const privacy = await request(origin, "GET", "/privacy/");
-  check("the privacy policy is served at /privacy/", privacy.status === 200 && privacy.text.includes("SplitMind privacy policy"), `${privacy.status}`);
+  check("the privacy policy is served at /privacy/", privacy.status === 200 && privacy.text.includes("SplitMind privacy policy"), detailOr(privacy.status, `${privacy.status}`));
 
   const discovery = await request(origin, "GET", "/.well-known/oauth-authorization-server");
   const issuer = (discovery.json as { issuer?: string } | undefined)?.issuer;
-  check("OAuth discovery names this origin as issuer", discovery.status === 200 && issuer === origin, `${discovery.status} issuer=${issuer}`);
+  check("OAuth discovery names this origin as issuer", discovery.status === 200 && issuer === origin, detailOr(discovery.status, `${discovery.status} issuer=${issuer}`));
 
   // The redirect allowlist (#77): a client that would send the code anywhere but Claude is refused at registration.
   const stranger = await request(origin, "POST", "/oauth/mcp/register", undefined, {
@@ -225,7 +256,7 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     token_endpoint_auth_method: "none",
   });
   const refusal = (stranger.json as { error?: string } | undefined)?.error;
-  check("a client with a non-Claude redirect URI can't register", stranger.status === 400, `${stranger.status} ${refusal ?? ""}`.trim());
+  check("a client with a non-Claude redirect URI can't register", stranger.status === 400, detailOr(stranger.status, `${stranger.status} ${refusal ?? ""}`.trim()));
 
   // The anonymous OAuth probes (#78). None of them can write to the gateway's KV: a client assertion is refused before the
   // library runs, an unknown client_id is refused before a grant is read, and an authorize GET for an unknown client is
@@ -242,7 +273,7 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     assertion.status === 401 &&
       assertion.json?.error === "invalid_client" &&
       String(assertion.json?.error_description).includes("not supported by this gateway"),
-    `${assertion.status} ${String(assertion.json?.error ?? "")}`.trim(),
+    detailOr(assertion.status, `${assertion.status} ${String(assertion.json?.error ?? "")}`.trim()),
   );
   const unknownClient = await formPost(origin, "/oauth/mcp/token", {
     grant_type: "refresh_token",
@@ -254,7 +285,7 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
     unknownClient.status === 401 &&
       unknownClient.json?.error === "invalid_client" &&
       String(unknownClient.json?.error_description).includes("Client not found"),
-    `${unknownClient.status} ${String(unknownClient.json?.error ?? "")}`.trim(),
+    detailOr(unknownClient.status, `${unknownClient.status} ${String(unknownClient.json?.error ?? "")}`.trim()),
   );
   const authorize = await fetch(
     `${origin}/oauth/mcp/authorize?${new URLSearchParams({
@@ -375,7 +406,7 @@ async function checkGuardrail(
     check(
       `no default ${service} connection`,
       listed.status === 200 && defaults.length === 0,
-      `${listed.status} ${mine.length} connection(s): [${mine.map((row) => row.connectionName).join(", ")}]`,
+      detailOr(listed.status, `${listed.status} ${mine.length} connection(s): [${mine.map((row) => row.connectionName).join(", ")}]`),
       { status: listed.status, carried: "admin" },
     );
     if (defaults.length > 0) {
@@ -407,10 +438,10 @@ async function checkGuardrail(
 
     const { actionId, input } = guardedWrites[service]!;
     const unnamed = await callTool(origin, token, "execute_action", { actionId, input });
-    check(`unnamed ${service} write is refused (MCP execute_action, no connectionName)`, unnamed.result?.ok === false, toolError(unnamed.result), { status: unnamed.status, carried: "runtime" });
+    check(`unnamed ${service} write is refused (MCP execute_action, no connectionName)`, unnamed.result?.ok === false, toolDetail(unnamed), { status: unnamed.status, carried: "runtime" });
     const named = await callTool(origin, token, "execute_action", { actionId, input, connectionName: "default" });
     const code = (named.result?.error as { code?: string } | undefined)?.code;
-    check(`${service} write to connectionName "default" is refused`, named.result?.ok === false && code === "connection_not_found", toolError(named.result), { status: named.status, carried: "runtime" });
+    check(`${service} write to connectionName "default" is refused`, named.result?.ok === false && code === "connection_not_found", toolDetail(named), { status: named.status, carried: "runtime" });
   }
 }
 
