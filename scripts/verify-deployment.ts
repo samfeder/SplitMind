@@ -15,7 +15,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
-import { allowlistedProviders, blockedActions, isInteractive, originProblem, tokenCharsProblem } from "./deploy.ts";
+import { allowlistedProviders, blockedActions, isInteractive, originProblem, shownOrigin, tokenCharsProblem } from "./deploy.ts";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -173,11 +173,6 @@ function detailOr(status: number, normal: string): string {
   return isRedirect(status) ? `${status} redirect, not followed` : normal;
 }
 
-/** The detail for an MCP write check: a 3xx names the redirect instead of "no result". */
-function toolDetail(call: { status: number; result: Record<string, unknown> | undefined }): string {
-  return detailOr(call.status, toolError(call.result));
-}
-
 function describe(result: { status: number; json: Envelope | undefined; text: string }): string {
   if (isRedirect(result.status)) return `${result.status} redirect, not followed`;
   return `${result.status}${result.json?.errorCode ? ` ${result.json.errorCode}` : ""}`;
@@ -217,7 +212,7 @@ export async function verify(origin: string, adminToken: string): Promise<Check[
   const tokenProblem = tokenCharsProblem(adminToken);
   if (tokenProblem) throw new Error(`the admin token is not usable: ${tokenProblem}`);
   const originError = originProblem(origin, { loopbackHttp: true });
-  if (originError) throw new Error(`refusing to send the admin token to ${origin}: ${originError}`);
+  if (originError) throw new Error(`refusing to send the admin token to ${shownOrigin(origin)}: ${originError}`);
   // The providers the deployment should offer are the ones its template allowlists.
   const template = readFileSync(join(root, "wrangler.template.jsonc"), "utf8");
   const expected = allowlistedProviders(template);
@@ -438,10 +433,10 @@ async function checkGuardrail(
 
     const { actionId, input } = guardedWrites[service]!;
     const unnamed = await callTool(origin, token, "execute_action", { actionId, input });
-    check(`unnamed ${service} write is refused (MCP execute_action, no connectionName)`, unnamed.result?.ok === false, toolDetail(unnamed), { status: unnamed.status, carried: "runtime" });
+    check(`unnamed ${service} write is refused (MCP execute_action, no connectionName)`, unnamed.result?.ok === false, detailOr(unnamed.status, toolError(unnamed.result)), { status: unnamed.status, carried: "runtime" });
     const named = await callTool(origin, token, "execute_action", { actionId, input, connectionName: "default" });
     const code = (named.result?.error as { code?: string } | undefined)?.code;
-    check(`${service} write to connectionName "default" is refused`, named.result?.ok === false && code === "connection_not_found", toolDetail(named), { status: named.status, carried: "runtime" });
+    check(`${service} write to connectionName "default" is refused`, named.result?.ok === false && code === "connection_not_found", detailOr(named.status, toolError(named.result)), { status: named.status, carried: "runtime" });
   }
 }
 
@@ -553,7 +548,7 @@ async function main(): Promise<number> {
   }
   const originError = originProblem(origin, { loopbackHttp: true });
   if (originError) {
-    console.error(values.origin ? `verify: --origin ${origin}: ${originError}` : `verify: the saved origin ${origin}: ${originError}`);
+    console.error(values.origin ? `verify: --origin ${shownOrigin(origin)}: ${originError}` : `verify: the saved origin ${shownOrigin(origin)}: ${originError}`);
     return 2;
   }
 
@@ -569,18 +564,18 @@ async function main(): Promise<number> {
     if (isTarget) {
       // The last deploy reported it as one of its targets: nothing to ask, even if it is not the saved origin.
     } else if (unreadable) {
-      refusal = `verify: splitmind.local.json is unreadable (${unreadable}), so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
-      question = `Send the admin token to ${origin}? splitmind.local.json is unreadable, so it cannot be checked against deploy's origin. [y/N] `;
+      refusal = `verify: splitmind.local.json is unreadable (${unreadable}), so ${shownOrigin(origin)} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
+      question = `Send the admin token to ${shownOrigin(origin)}? splitmind.local.json is unreadable, so it cannot be checked against deploy's origin. [y/N] `;
     } else if (savedState && savedState.origin === undefined && savedState.lastTargets === undefined) {
-      refusal = `verify: splitmind.local.json has no saved origin or targets, so ${origin} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
-      question = `Send the admin token to ${origin}? splitmind.local.json has no saved origin or targets, so it cannot be checked against deploy's origin. [y/N] `;
+      refusal = `verify: splitmind.local.json has no saved origin or targets, so ${shownOrigin(origin)} cannot be checked against deploy's origin; pass --trust-origin to send the admin token there anyway`;
+      question = `Send the admin token to ${shownOrigin(origin)}? splitmind.local.json has no saved origin or targets, so it cannot be checked against deploy's origin. [y/N] `;
     } else if (originMismatch(values.origin, saved)) {
-      refusal = `verify: --origin ${origin} is not the origin saved by deploy (${saved}); pass --trust-origin to send the admin token there anyway`;
-      question = `Send the admin token to ${origin}? It is not the origin saved by deploy (${saved}). [y/N] `;
+      refusal = `verify: --origin ${shownOrigin(origin)} is not the origin saved by deploy (${shownOrigin(saved ?? "")}); pass --trust-origin to send the admin token there anyway`;
+      question = `Send the admin token to ${shownOrigin(origin)}? It is not the origin saved by deploy (${shownOrigin(saved ?? "")}). [y/N] `;
     } else if (lastTargets) {
-      const listed = lastTargets.join(", ") || "none";
-      refusal = `verify: ${origin} was not among the last deploy's targets (${listed}); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`;
-      question = `Send the admin token to ${origin}? The last deploy did not report it as one of its targets (${listed}). [y/N] `;
+      const listed = lastTargets.map(shownOrigin).join(", ") || "none";
+      refusal = `verify: ${shownOrigin(origin)} was not among the last deploy's targets (${listed}); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`;
+      question = `Send the admin token to ${shownOrigin(origin)}? The last deploy did not report it as one of its targets (${listed}). [y/N] `;
     }
     if (refusal && question) {
       if (!isInteractive()) {
@@ -609,7 +604,7 @@ async function main(): Promise<number> {
     return 2;
   }
 
-  console.log(`Verifying ${origin}`);
+  console.log(`Verifying ${shownOrigin(origin)}`);
   const checks = await verify(origin, adminToken);
   for (const { name, ok, detail } of checks) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}  (${detail})`);
