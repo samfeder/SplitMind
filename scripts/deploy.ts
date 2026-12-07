@@ -124,11 +124,17 @@ export function maskUserinfo(value: string): string {
   return `${value.slice(0, authorityStart)}***@${value.slice(at + 1)}`;
 }
 
-/** An origin-like value for a message: userinfo masked, JSON-quoted when it holds control, non-ASCII or space characters. */
+/** JSON-quotes a value, then writes each UTF-16 code unit outside 0x20-0x7e as \u plus 4 lower-case hex digits. */
+export function quoted(value: string): string {
+  // oxlint-disable-next-line no-control-regex -- matching every non-printable code unit is the point
+  return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
+/** An origin-like value for a message: userinfo masked, quoted when it holds control, non-ASCII or space characters. */
 export function shownOrigin(value: string): string {
   const masked = maskUserinfo(value);
   // oxlint-disable-next-line no-control-regex -- detecting control and non-printable characters is the point
-  return /[\x00-\x1f\x7f-\uffff\s]/.test(masked) ? JSON.stringify(masked) : masked;
+  return /[\x00-\x1f\x7f-\uffff\s]/.test(masked) ? quoted(masked) : masked;
 }
 
 /** Fills the template's <placeholders>. Throws if any placeholder is left, so a half-rendered config never deploys. */
@@ -143,7 +149,7 @@ export function renderTemplate(template: string, values: RenderValues): string {
   };
   let rendered = template;
   for (const [placeholder, value] of Object.entries(replacements)) {
-    if (!/^[\w.:/-]*$/.test(value)) throw new Error(`unsafe value for ${placeholder}: ${JSON.stringify(maskUserinfo(value))}`);
+    if (!/^[\w.:/-]*$/.test(value)) throw new Error(`unsafe value for ${placeholder}: ${quoted(maskUserinfo(value))}`);
     rendered = rendered.replaceAll(`"${placeholder}"`, JSON.stringify(value));
   }
   const left = stripComments(rendered).match(/"<[a-z0-9-]+>"/g);
@@ -354,8 +360,9 @@ function candidateEnds(flat: string): number[] {
 /**
  * Replaces, with one [redacted] per maximal stretch: full copies of the secret (also JSON-escaped), any run of
  * MIN_SECRET_RUN or more characters that is part of it, a cut-off start of it at the very end of the output (even
- * followed by whitespace or ANSI CSI sequences, complete or cut off), and a copy split across lines. Matching runs on the output with
- * line breaks removed; an index map takes each match back to the original text, line breaks inside it included.
+ * followed by whitespace or ANSI CSI sequences, complete or cut off), and a copy split across lines. Matching runs
+ * on the output with line breaks removed; an index map takes each match back to the original text, line breaks
+ * inside it included.
  */
 export function redact(output: string | null | undefined, secret: string | undefined): string {
   const text = output ?? "";
