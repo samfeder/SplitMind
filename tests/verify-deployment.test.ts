@@ -4609,6 +4609,8 @@ describe("npm run verify and verify() mask the origins they echo (#223)", () => 
   });
 
   afterEach(() => {
+    // Decision 10: the "verify() itself" tests spy on globalThis.fetch; the spy must not outlive them.
+    vi.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -4664,6 +4666,25 @@ describe("npm run verify and verify() mask the origins they echo (#223)", () => 
       expect(result.stderr).toContain(`verify: --origin ${DIRTY_SHOWN}: `);
       expectClean(result);
       expect(sent()).toEqual([]);
+    });
+
+    it("A9: --origin with a C1 control byte: the message shows \\u009b, never the raw byte", async () => {
+      const result = await run(["--origin", "https://h.example\u009b31m"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain('verify: --origin "https://h.example\\u009b31m": ');
+      expect(result.stdout + result.stderr).not.toContain("\u009b");
+      expect(sent()).toEqual([]);
+    });
+
+    it("A9: a saved origin with a bidi override: spelled out, never the raw character", async () => {
+      save("https://h.example\u202e");
+
+      const result = await run([]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain('verify: the saved origin "https://h.example\\u202e": ');
+      expect(result.stdout + result.stderr).not.toContain("\u202e");
     });
 
     it("--origin with a space is named as a JSON string", async () => {
@@ -4793,6 +4814,12 @@ describe("npm run verify and verify() mask the origins they echo (#223)", () => 
       expect(failure!.message).toBe(
         "refusing to send the admin token to https://***@b.example/p?q=1#f: not in canonical form; use https://b.example",
       );
+    });
+  });
+
+  describe("decision 10: no spy outlives its test", () => {
+    it("globalThis.fetch is the real one after the verify() tests above", () => {
+      expect(vi.isMockFunction(globalThis.fetch)).toBe(false);
     });
   });
 });

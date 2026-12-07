@@ -6051,6 +6051,14 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
       expect(result.stderr).toContain('deploy: --origin "https://b.example\\tx": ');
     });
 
+    it("A9: --origin with a C1 control byte: the message shows \\u009b, never the raw byte", () => {
+      const result = run({ ...INTERACTIVE, ...envToken }, "--origin", "https://h.example\u009b31m");
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain('deploy: --origin "https://h.example\\u009b31m": ');
+      expect(result.stdout + result.stderr).not.toContain("\u009b");
+    });
+
     it("a canonical origin is named exactly as typed (control)", () => {
       const result = run({ ...INTERACTIVE, ...envToken }, "--origin", "https://B.example:8443");
 
@@ -6079,6 +6087,28 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
       expect(result.stderr).toContain('unsafe value for <public-origin>: "https://***@x.example\\u001b[31m"');
       expect(result.stdout + result.stderr).not.toContain("pw-x");
       expect(result.stdout + result.stderr).not.toContain(String.fromCharCode(27));
+    });
+
+    it("A9: a saved origin with a C1 control byte: the message shows \\u009b, never the raw byte", () => {
+      saveOrigin("https://u:pw-x@x.example\u009b31m");
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status, result.stdout + result.stderr).not.toBe(0);
+      expect(result.stderr).toContain('unsafe value for <public-origin>: "https://***@x.example\\u009b31m"');
+      expect(result.stdout + result.stderr).not.toContain("pw-x");
+      expect(result.stdout + result.stderr).not.toContain("\u009b");
+    });
+
+    it("A9: a saved origin with a bidi override and a DEL: both spelled out", () => {
+      saveOrigin("https://x.example\u202e\u007f");
+
+      const result = run({ ...INTERACTIVE });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('unsafe value for <public-origin>: "https://x.example\\u202e\\u007f"');
+      expect(result.stdout + result.stderr).not.toContain("\u202e");
+      expect(result.stdout + result.stderr).not.toContain("\u007f");
     });
 
     it("control: a saved origin without userinfo that the gate refuses is named as it is", () => {
@@ -7012,10 +7042,10 @@ describe("shownOrigin: naming an origin in a message (#223 origin)", () => {
       ["not a url", '"not a url"'],
       ["a b", '"a b"'],
       ["\n", '"\\n"'],
-      ["https://bücher.example", '"https://bücher.example"'],
-      ["https://b.example\u00a0", '"https://b.example\u00a0"'],
-      // JSON.stringify leaves U+2028 as it is.
-      ["https://b.example\u2028", '"https://b.example\u2028"'],
+      // Everything outside 0x20-0x7e is written as \uXXXX (lower-case hex), also what JSON.stringify leaves as it is.
+      ["https://bücher.example", '"https://b\\u00fccher.example"'],
+      ["https://b.example\u00a0", '"https://b.example\\u00a0"'],
+      ["https://b.example\u2028", '"https://b.example\\u2028"'],
     ];
     for (const [value, expected] of CASES) {
       it(`${JSON.stringify(value)} is shown as ${expected.replace(/[^\x20-\x7e]/g, "?")}`, () => {
@@ -7024,10 +7054,7 @@ describe("shownOrigin: naming an origin in a message (#223 origin)", () => {
     }
 
     it("DEL (0x7f) is a control character too: the result is quoted", () => {
-      const shown = shownOrigin("https://b.example\u007f");
-
-      expect(shown.startsWith('"https://b.example')).toBe(true);
-      expect(shown.endsWith('"')).toBe(true);
+      expect(shownOrigin("https://b.example\u007f")).toBe('"https://b.example\\u007f"');
     });
 
     it("the tilde (0x7e) is the last plain character and the space (0x20) the first non-plain one", () => {
@@ -7042,6 +7069,72 @@ describe("shownOrigin: naming an origin in a message (#223 origin)", () => {
       expect(shown).toBe('"https://***@x.example\\u001b[31m"');
       expect(shown).not.toContain("\u001b");
       expect(shown).not.toContain("pw-4e7b2d");
+    });
+  });
+});
+
+// Addendum 2, decision 8 (A9): quoted output escapes every non-printable character, so no raw byte of it reaches a terminal.
+describe("shownOrigin and the unsafe-value message escape every non-printable character (#223 origin, A9)", () => {
+  const shownOrigin = (value: string): string => {
+    const fn = (deployModule as Record<string, unknown>).shownOrigin;
+    if (typeof fn !== "function") throw new Error("#1535: scripts/deploy.ts does not export a function named shownOrigin");
+    return (fn as (value: string) => string)(value);
+  };
+  const PRINTABLE = /^[\x20-\x7e]*$/;
+
+  const CASES: [string, string, string][] = [
+    ["C1 CSI (U+009B)", "https://h.example\u009b31m", '"https://h.example\\u009b31m"'],
+    ["bidi override (U+202E)", "https://h.example\u202e", '"https://h.example\\u202e"'],
+    ["DEL (U+007F)", "https://h.example\u007f", '"https://h.example\\u007f"'],
+    ["C1 next line (U+0085)", "https://h.example\u0085x", '"https://h.example\\u0085x"'],
+    ["paragraph separator (U+2029)", "https://h.example\u2029", '"https://h.example\\u2029"'],
+    ["line separator (U+2028)", "https://h.example\u2028", '"https://h.example\\u2028"'],
+    ["zero-width space (U+200B)", "https://h.example\u200b", '"https://h.example\\u200b"'],
+    ["a non-ASCII letter", "https://h\u00e9.example", '"https://h\\u00e9.example"'],
+    ["an astral character as two code units", "https://h.example\ud83d\ude00", '"https://h.example\\ud83d\\ude00"'],
+    ["JSON's short forms stay", "https://h.example\t\n", '"https://h.example\\t\\n"'],
+    ["a backslash and a quote keep JSON's escapes", 'https://h.example\\"\u009b', '"https://h.example\\\\\\"\\u009b"'],
+  ];
+  for (const [label, value, expected] of CASES) {
+    it(`${label}: every character of the result is 0x20-0x7e, and the escape is spelled out`, () => {
+      const shown = shownOrigin(value);
+
+      expect(shown).toBe(expected);
+      expect(shown).toMatch(PRINTABLE);
+    });
+  }
+
+  it("userinfo and a C1 byte: masked, escaped, all printable", () => {
+    const shown = shownOrigin("https://u:pw-x@x.example\u009b31m");
+
+    expect(shown).toBe('"https://***@x.example\\u009b31m"');
+    expect(shown).toMatch(PRINTABLE);
+  });
+
+  it("a plain origin is still returned as it is, unquoted (control)", () => {
+    expect(shownOrigin("https://h.example:8443")).toBe("https://h.example:8443");
+    expect(shownOrigin("https://h.example/~!")).toBe("https://h.example/~!");
+  });
+
+  describe("quoted (tested when deploy.ts exports it)", () => {
+    const quoted = (deployModule as Record<string, unknown>).quoted as ((value: string) => string) | undefined;
+    const have = typeof quoted === "function";
+
+    it.skipIf(!have)("escapes DEL, C1 controls, bidi overrides, separators and non-ASCII as lower-case \\uXXXX, per code unit", () => {
+      expect(quoted!("a\u007fb")).toBe('"a\\u007fb"');
+      expect(quoted!("\u009b\u0085")).toBe('"\\u009b\\u0085"');
+      expect(quoted!("\u202e")).toBe('"\\u202e"');
+      expect(quoted!("\u2028\u2029")).toBe('"\\u2028\\u2029"');
+      expect(quoted!("\u00e9\u00ff")).toBe('"\\u00e9\\u00ff"');
+      expect(quoted!("\ud83d\ude00")).toBe('"\\ud83d\\ude00"');
+    });
+
+    it.skipIf(!have)("keeps JSON's own forms and leaves printable ASCII alone", () => {
+      expect(quoted!("a\tb\nc\r")).toBe('"a\\tb\\nc\\r"');
+      expect(quoted!('q"b\\')).toBe('"q\\"b\\\\"');
+      expect(quoted!("\u0001\u001b")).toBe('"\\u0001\\u001b"');
+      expect(quoted!("plain ~!")).toBe('"plain ~!"');
+      expect(quoted!("")).toBe('""');
     });
   });
 });
