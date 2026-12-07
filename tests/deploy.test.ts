@@ -5965,12 +5965,20 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
       ["", "not a URL origin"],
     ];
 
+    // #223: how the flag's value is named in the message, written out by hand. Userinfo is masked up to its last "@"; a value
+    // with a space is shown as a JSON string. Every other value is shown as it is.
+    const SHOWN: Record<string, string> = {
+      "https://a@b.example": "https://***@b.example",
+      "https://user:secret@b.example": "https://***@b.example",
+      "not a url": '"not a url"',
+    };
+
     for (const [origin, problem] of flagged) {
       it(`--origin ${JSON.stringify(origin)}: exit 2, the pinned line, no wrangler call, nothing saved, nothing fetched`, () => {
         const result = run({ ...INTERACTIVE, ...envToken }, "--origin", origin);
 
         expect(result.status, result.stdout + result.stderr).toBe(2);
-        expect(result.stderr).toContain(`deploy: --origin ${origin}: ${problem}`);
+        expect(result.stderr).toContain(`deploy: --origin ${SHOWN[origin] ?? origin}: ${problem}`);
         expect(readAccount().calls).toEqual([]);
         expect(existsSync(join(checkout, "splitmind.local.json"))).toBe(false);
         expect(requests()).toEqual([]);
@@ -6008,6 +6016,46 @@ describe("deploy checks its origins with the shared predicate (#213)", { timeout
         expect(result.stderr, flag).toContain("deploy: --origin https://B.example: not in canonical form; use https://b.example");
         expect(readAccount().calls, flag).toEqual([]);
       }
+    });
+  });
+
+  describe("#223 A1: --origin names the value masked", () => {
+    // A generated test value, not a credential.
+    const PW = "pw-4e7b2d";
+
+    it("--origin https://user:pw@b.example: exit 2, https://***@b.example, never the user or the password", () => {
+      const result = run({ ...INTERACTIVE, ...envToken }, "--origin", "https://user:pw@b.example");
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("deploy: --origin https://***@b.example: not in canonical form; use https://b.example");
+      expect(result.stderr).not.toContain("user");
+      expect(result.stderr).not.toContain("pw@");
+      expect(readAccount().calls).toEqual([]);
+      expect(requests()).toEqual([]);
+    });
+
+    it("--origin with a password and an ESC byte: masked, JSON-escaped, no raw ESC and no password anywhere", () => {
+      const result = run({ ...INTERACTIVE, ...envToken }, "--origin", `https://u:${PW}@x.example\u001b[31m`);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain('deploy: --origin "https://***@x.example\\u001b[31m": ');
+      expect(result.stdout + result.stderr).not.toContain(PW);
+      expect(result.stdout + result.stderr).not.toContain(String.fromCharCode(27));
+      expect(readAccount().calls).toEqual([]);
+    });
+
+    it("--origin with a tab: named as a JSON string", () => {
+      const result = run({ ...INTERACTIVE, ...envToken }, "--origin", "https://b.example\tx");
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain('deploy: --origin "https://b.example\\tx": ');
+    });
+
+    it("a canonical origin is named exactly as typed (control)", () => {
+      const result = run({ ...INTERACTIVE, ...envToken }, "--origin", "https://B.example:8443");
+
+      expect(result.status, result.stderr).toBe(2);
+      expect(result.stderr).toContain("deploy: --origin https://B.example:8443: not in canonical form; use https://b.example:8443");
     });
   });
 
@@ -6673,5 +6721,295 @@ describe("isLoopbackHttp (#1506 T2)", () => {
       expect(originProblem(origin, { loopbackHttp: true }) === undefined, origin).toBe(expected);
       expect(isLoopbackHttp(new URL(origin)), origin).toBe(expected);
     }
+  });
+});
+
+// #226 items 1, 2 and 7: redact() and a prefix of the secret that sits at the end of the output behind a cut-off escape.
+// Called directly, with literal secrets and literal expected text. Every secret here is a generated test value.
+describe("redact: a prefix at the end behind a cut-off or lookalike escape (#226)", () => {
+  // 44 distinct characters, none of them ESC, "[" or a digit. "z" is not among them.
+  const S = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr";
+  // A secret that starts like the parameters of an escape sequence: "1234a".
+  const N = "1234abcdefghijklmnopqrstuvwxyzQRSTUVWXYZ";
+  // Q holds a double quote and a backslash, so its JSON-escaped form differs.
+  const Q = 'ab"cd\\efghijklmnopqrstuvwxyz0123456789ABCDEFGH';
+  const ESC = "\u001b";
+  const R = "[redacted]";
+
+  describe("decision 3: pinned shapes", () => {
+    it("a prefix of 4 to 7 characters followed by '[0m' with no ESC is literal text, not at the end: unchanged", () => {
+      for (const length of [4, 5, 6, 7]) {
+        const text = `near ${S.slice(0, length)}[0m`;
+        expect(redact(text, S), `${length} characters`).toBe(text);
+      }
+    });
+
+    it("a prefix followed by a cut-off ESC [ 0 is redacted, the cut-off escape stays", () => {
+      expect(redact(`near ${S.slice(0, 4)}${ESC}[0`, S)).toBe(`near ${R}${ESC}[0`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[0`, S)).toBe(`near ${R}${ESC}[0`);
+      expect(redact(`near ${S.slice(0, 7)}${ESC}[0`, S)).toBe(`near ${R}${ESC}[0`);
+    });
+
+    it("a prefix followed by a lone ESC is redacted", () => {
+      expect(redact(`near ${S.slice(0, 4)}${ESC}`, S)).toBe(`near ${R}${ESC}`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}`, S)).toBe(`near ${R}${ESC}`);
+      expect(redact(`near ${S.slice(0, 7)}${ESC}`, S)).toBe(`near ${R}${ESC}`);
+    });
+
+    it("a prefix followed by ESC [ is redacted", () => {
+      expect(redact(`near ${S.slice(0, 4)}${ESC}[`, S)).toBe(`near ${R}${ESC}[`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[`, S)).toBe(`near ${R}${ESC}[`);
+      expect(redact(`near ${S.slice(0, 7)}${ESC}[`, S)).toBe(`near ${R}${ESC}[`);
+    });
+
+    it("a cut-off escape with parameters (digits, ';', '?') is removed the same way", () => {
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[1;3`, S)).toBe(`near ${R}${ESC}[1;3`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[?25`, S)).toBe(`near ${R}${ESC}[?25`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[12;`, S)).toBe(`near ${R}${ESC}[12;`);
+    });
+
+    it("a complete escape between the prefix and the cut-off one does not hide the prefix", () => {
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[0m${ESC}[1`, S)).toBe(`near ${R}${ESC}[0m${ESC}[1`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[0m${ESC}`, S)).toBe(`near ${R}${ESC}[0m${ESC}`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[1m${ESC}[0m${ESC}[`, S)).toBe(`near ${R}${ESC}[1m${ESC}[0m${ESC}[`);
+    });
+
+    it("whitespace around the cut-off escape and a line break after it are skipped", () => {
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[0\n`, S)).toBe(`near ${R}${ESC}[0\n`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}\r\n`, S)).toBe(`near ${R}${ESC}\r\n`);
+      expect(redact(`near ${S.slice(0, 6)} ${ESC}[0 \n`, S)).toBe(`near ${R} ${ESC}[0 \n`);
+      expect(redact(`near ${S.slice(0, 6)}${ESC}[0m \n${ESC}`, S)).toBe(`near ${R}${ESC}[0m \n${ESC}`);
+    });
+
+    it("the cut-off escape holds for the JSON-escaped form of the secret too", () => {
+      const escaped = JSON.stringify(Q).slice(1, -1);
+      expect(escaped).not.toBe(Q);
+      expect(redact(`x ${escaped.slice(0, 6)}${ESC}[0`, Q)).toBe(`x ${R}${ESC}[0`);
+      expect(redact(`x ${escaped.slice(0, 6)}${ESC}`, Q)).toBe(`x ${R}${ESC}`);
+    });
+
+    it("the whole of the secret before a cut-off escape is redacted too (a full copy is not a prefix)", () => {
+      expect(redact(`near ${S}${ESC}[0`, S)).toBe(`near ${R}${ESC}[0`);
+    });
+  });
+
+  describe("item 7: the secret starts like an escape's parameters", () => {
+    it("output ending ESC [ 1234a, secret starting 1234a: the 1234a is redacted, the ESC [ stays", () => {
+      expect(redact(`x ${ESC}[1234a`, N)).toBe(`x ${ESC}[${R}`);
+    });
+
+    it("with a line break inside the digits, and nothing before the escape", () => {
+      expect(redact(`${ESC}[1234a`, N)).toBe(`${ESC}[${R}`);
+      expect(redact(`x ${ESC}[12\n34a`, N)).toBe(`x ${ESC}[${R}`);
+    });
+
+    it("every match is redacted: a copy mid-output and the trailing 1234a, in one pass", () => {
+      expect(redact(`mid ${N.slice(10, 20)} end ${ESC}[1234a`, N)).toBe(`mid ${R} end ${ESC}[${R}`);
+    });
+
+    it("control: the same ending, a secret that does not start with 1234a: a genuine colour code, unchanged", () => {
+      expect(redact(`x ${ESC}[1234a`, S)).toBe(`x ${ESC}[1234a`);
+    });
+
+    it("control: 1234 without the final letter is not the start of the secret, 3 characters are too few", () => {
+      expect(redact(`x ${ESC}[123`, N)).toBe(`x ${ESC}[123`);
+    });
+  });
+
+  describe("controls: nothing else is redacted", () => {
+    it("unrelated trailing escapes leave the text unchanged", () => {
+      for (const text of [
+        `output done${ESC}[0m\n${ESC}[1`,
+        `output done${ESC}`,
+        `output done${ESC}[`,
+        `near zzzzzz${ESC}[0`,
+        `near zzzzzz${ESC}`,
+        `near zzzzzz${ESC}[`,
+        `near zzzzzz${ESC}[0m`,
+      ]) {
+        expect(redact(text, S), JSON.stringify(text)).toBe(text);
+      }
+    });
+
+    it("a 3-character prefix is not redacted, whatever follows", () => {
+      for (const tail of [`${ESC}[0`, ESC, `${ESC}[`, `${ESC}[1;3`]) {
+        const text = `near ${S.slice(0, 3)}${tail}`;
+        expect(redact(text, S), JSON.stringify(tail)).toBe(text);
+      }
+    });
+
+    it("a prefix that is followed by more text after the cut-off escape is not at the end: unchanged", () => {
+      for (const text of [`near ${S.slice(0, 6)}${ESC}[0 and more words`, `near ${S.slice(0, 6)}${ESC} and more words`]) {
+        expect(redact(text, S), JSON.stringify(text)).toBe(text);
+      }
+    });
+
+    it("a prefix followed by '[0' with no ESC is literal text: unchanged", () => {
+      const text = `near ${S.slice(0, 6)}[0`;
+      expect(redact(text, S)).toBe(text);
+    });
+
+    it("the existing shapes still hold: a prefix before a complete reset, and a prefix at the very end", () => {
+      expect(redact(`failed near ${S.slice(0, 6)}${ESC}[0m\n`, S)).toBe(`failed near ${R}${ESC}[0m\n`);
+      expect(redact(`near ${S.slice(0, 6)}`, S)).toBe(`near ${R}`);
+    });
+  });
+
+  describe("linear time", () => {
+    const timed = <T>(work: () => T): { value: T; ms: number } => {
+      const started = performance.now();
+      const value = work();
+      return { value, ms: performance.now() - started };
+    };
+
+    it("200000 characters of filler, then a prefix and a cut-off ESC [, in under a second", () => {
+      const filler = "x".repeat(200_000);
+      const { value, ms } = timed(() => redact(`${filler}${S.slice(0, 6)}${ESC}[`, S));
+
+      expect(value).toBe(`${filler}${R}${ESC}[`);
+      expect(ms).toBeLessThan(1000);
+    });
+
+    it("a prefix, then 30000 repetitions of ESC [ with nothing after them, is unchanged and found in under a second", () => {
+      const text = `near ${S.slice(0, 6)}${`${ESC}[`.repeat(30_000)}`;
+      const { value, ms } = timed(() => redact(text, S));
+
+      expect(value).toBe(text);
+      expect(ms).toBeLessThan(1000);
+    });
+
+    it("100000 repetitions of ESC, then 'x', is unchanged in under a second", () => {
+      const text = `${ESC}`.repeat(100_000) + "x";
+      const { value, ms } = timed(() => redact(text, S));
+
+      expect(value).toBe(text);
+      expect(ms).toBeLessThan(1000);
+    });
+  });
+});
+
+// #223 item 1: how an origin-like value is named in a message. Reached through `import * as`, so only these tests fail
+// until the function exists. Expected text is written out by hand.
+describe("shownOrigin: naming an origin in a message (#223 origin)", () => {
+  const shownOrigin = (value: string): string => {
+    const fn = (deployModule as Record<string, unknown>).shownOrigin;
+    if (typeof fn !== "function") throw new Error("#1535: scripts/deploy.ts does not export a function named shownOrigin");
+    return (fn as (value: string) => string)(value);
+  };
+
+  describe("A3: a value that needs no change prints exactly as it is", () => {
+    for (const value of [
+      "https://b.example",
+      "https://b.example:8443",
+      "https://splitmind.fake-subdomain.workers.dev",
+      "http://127.0.0.1:8787",
+      "http://[::1]:8787",
+      "http://localhost",
+      "https://b.example/path?x=1#frag",
+      "https://b.example/~tilde",
+      "file:///etc/passwd",
+      "data:,x",
+      "",
+    ]) {
+      it(`${JSON.stringify(value)} is unchanged`, () => {
+        expect(shownOrigin(value)).toBe(value);
+      });
+    }
+  });
+
+  describe("A3: userinfo is masked up to the last @ of the authority", () => {
+    const CASES: [string, string][] = [
+      ["https://a@b.example", "https://***@b.example"],
+      ["https://user:pw@b.example", "https://***@b.example"],
+      ["https://user:pw@b.example:8443", "https://***@b.example:8443"],
+      ["http://user:pw@127.0.0.1:8787", "http://***@127.0.0.1:8787"],
+      ["https://a@b@c.example", "https://***@c.example"],
+      ["https://a:p@ss@b.example", "https://***@b.example"],
+      ["https://a@b@c@d.example/x", "https://***@d.example/x"],
+      ["https://@b.example", "https://***@b.example"],
+      ["https://u@", "https://***@"],
+      ["https://user:pw@b.example/path?q=1#f", "https://***@b.example/path?q=1#f"],
+      ["https://user:pw@b.example?q=1", "https://***@b.example?q=1"],
+      ["https://user:pw@b.example#f", "https://***@b.example#f"],
+      ["HTTPS://user:pw@b.example", "HTTPS://***@b.example"],
+    ];
+    for (const [value, expected] of CASES) {
+      it(`${value} is shown as ${expected}`, () => {
+        expect(shownOrigin(value)).toBe(expected);
+      });
+    }
+
+    it("an @ after the authority ends (in the path, query or fragment) is not userinfo: unchanged", () => {
+      for (const value of ["https://b.example/x@y", "https://b.example?x=a@b", "https://b.example#@", "https://b.example/a@b/c@d"]) {
+        expect(shownOrigin(value), value).toBe(value);
+      }
+    });
+
+    it("the user and the password never appear in what is shown", () => {
+      const shown = shownOrigin("https://hunter:pw-4e7b2d@b.example");
+
+      expect(shown).not.toContain("hunter");
+      expect(shown).not.toContain("pw-4e7b2d");
+    });
+
+    it("masking comes first: a space or control character that sat inside the userinfo goes with it", () => {
+      expect(shownOrigin("https://a:p w@b.example")).toBe("https://***@b.example");
+      expect(shownOrigin("https://a:p\u001bw@b.example")).toBe("https://***@b.example");
+    });
+  });
+
+  describe("A3: no :// means no masking", () => {
+    for (const value of ["x@y", "a@b.example", "user:pw@b.example", "mailto:a@b.example", "@", "b.example"]) {
+      it(`${JSON.stringify(value)} is unchanged`, () => {
+        expect(shownOrigin(value)).toBe(value);
+      });
+    }
+  });
+
+  describe("A3: a control character, a space or a non-ASCII character makes it a JSON string", () => {
+    const CASES: [string, string][] = [
+      ["https://b.example\n", '"https://b.example\\n"'],
+      ["https://b.example\r\n", '"https://b.example\\r\\n"'],
+      ["https://b.example\t", '"https://b.example\\t"'],
+      ["https://b.example\u0001", '"https://b.example\\u0001"'],
+      ["https://b.example\u001b[31m", '"https://b.example\\u001b[31m"'],
+      ["https://b.\texample", '"https://b.\\texample"'],
+      ["https://b.example x", '"https://b.example x"'],
+      [" https://b.example", '" https://b.example"'],
+      ["https://b.example ", '"https://b.example "'],
+      ["not a url", '"not a url"'],
+      ["a b", '"a b"'],
+      ["\n", '"\\n"'],
+      ["https://bücher.example", '"https://bücher.example"'],
+      ["https://b.example\u00a0", '"https://b.example\u00a0"'],
+      // JSON.stringify leaves U+2028 as it is.
+      ["https://b.example\u2028", '"https://b.example\u2028"'],
+    ];
+    for (const [value, expected] of CASES) {
+      it(`${JSON.stringify(value)} is shown as ${expected.replace(/[^\x20-\x7e]/g, "?")}`, () => {
+        expect(shownOrigin(value)).toBe(expected);
+      });
+    }
+
+    it("DEL (0x7f) is a control character too: the result is quoted", () => {
+      const shown = shownOrigin("https://b.example\u007f");
+
+      expect(shown.startsWith('"https://b.example')).toBe(true);
+      expect(shown.endsWith('"')).toBe(true);
+    });
+
+    it("the tilde (0x7e) is the last plain character and the space (0x20) the first non-plain one", () => {
+      expect(shownOrigin("https://b.example/~")).toBe("https://b.example/~");
+      expect(shownOrigin("https://b.example/ ")).toBe('"https://b.example/ "');
+      expect(shownOrigin("https://b.example/!")).toBe("https://b.example/!");
+    });
+
+    it("userinfo and a control character together: masked first, then quoted, and no raw ESC is left", () => {
+      const shown = shownOrigin("https://u:pw-4e7b2d@x.example\u001b[31m");
+
+      expect(shown).toBe('"https://***@x.example\\u001b[31m"');
+      expect(shown).not.toContain("\u001b");
+      expect(shown).not.toContain("pw-4e7b2d");
+    });
   });
 });

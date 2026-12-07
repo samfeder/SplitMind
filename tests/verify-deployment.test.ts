@@ -17,6 +17,24 @@ const ADMIN = "test-admin-token";
 const RUNTIME = "test-runtime-token";
 const OFFERED = ["slack", "gmail", "notion", "netlify", "cloudflare_dns", "cloudflare_worker", "mail_watch"];
 
+// #223: how an origin-like value is named in a message. Written out by hand, value by value (userinfo up to its last "@"
+// becomes "***@"; a value with a control character, a space or a non-ASCII character is shown as a JSON string). Any value
+// not listed is shown as it is.
+const SHOWN: Record<string, string> = {
+  "http://localhost@example.invalid": "http://***@example.invalid",
+  "http://127.0.0.1@example.invalid": "http://***@example.invalid",
+  "http://[::1]@example.invalid": "http://***@example.invalid",
+  "https://a@b.example": "https://***@b.example",
+  "https://user:secret@b.example": "https://***@b.example",
+  "https://b.example\n": '"https://b.example\\n"',
+  "https://b.example\u0001": '"https://b.example\\u0001"',
+  "https://b.example\r\n": '"https://b.example\\r\\n"',
+  "https://b.\texample": '"https://b.\\texample"',
+  " https://b.example": '" https://b.example"',
+  "not a url": '"not a url"',
+};
+const shown = (origin: string): string => SHOWN[origin] ?? origin;
+
 interface Behaviour {
   proxyOpen: boolean;
   connections?: { service: string; connectionName: string; default: boolean; profile?: { accountId: string; workspaceId?: string } }[];
@@ -628,7 +646,7 @@ describe("verify() guards the admin token itself (#208)", () => {
         );
 
         expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
-        expect(failure!.message).toBe(refused(origin, problem));
+        expect(failure!.message).toBe(refused(shown(origin), problem));
         expect(failure!.message).not.toContain(ADMIN);
         expect(urls).toEqual([]);
       });
@@ -727,7 +745,7 @@ describe("npm run verify (main) applies the same origin and token rules (#208)",
       const result = await runWith(["--origin", origin], ADMIN);
 
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain(`verify: --origin ${origin}: ${problem}`);
+      expect(result.stderr).toContain(`verify: --origin ${shown(origin)}: ${problem}`);
       expect(result.stdout).not.toContain("Verifying");
       expect(result.stdout).not.toMatch(/^(PASS|FAIL) {2}/m);
       expect(result.stdout + result.stderr).not.toContain(ADMIN);
@@ -1718,7 +1736,7 @@ describe("verify and npm run verify check the origin with the shared predicate (
         const failure = await failureOf(origin);
 
         expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
-        expect(failure!.message).toBe(refusedMessage(origin, CANONICAL));
+        expect(failure!.message).toBe(refusedMessage(shown(origin), CANONICAL));
         expect(failure!.message).not.toContain(ADMIN);
         expect(urls).toEqual([]);
       });
@@ -1741,7 +1759,7 @@ describe("verify and npm run verify check the origin with the shared predicate (
         const failure = await failureOf(origin);
 
         expect(failure, JSON.stringify(origin)).toBeInstanceOf(Error);
-        expect(failure!.message, JSON.stringify(origin)).toBe(refusedMessage(origin, "not a URL origin"));
+        expect(failure!.message, JSON.stringify(origin)).toBe(refusedMessage(shown(origin), "not a URL origin"));
       }
       expect(urls).toEqual([]);
     });
@@ -1973,7 +1991,8 @@ describe("verify and npm run verify check the origin with the shared predicate (
       const result = await run([]);
 
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain(`verify: the saved origin https://a@b.example: ${CANONICAL}`);
+      expect(result.stderr).toContain(`verify: the saved origin https://***@b.example: ${CANONICAL}`);
+      expect(result.stderr).not.toContain("a@b");
       expect(recorded()).toEqual([]);
     });
 
@@ -4451,8 +4470,20 @@ describe("3xx handling and opaque origins in verify's fetch helpers and checks (
       });
       return { origin, closed };
     }
-    const within = <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
-      Promise.race([work, new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${what} did not return within ${ms} ms`)), ms))]);
+    // The timer is cleared once the race settles, so a passing test leaves no pending timer behind (#245).
+    const within = async <T>(work: Promise<T>, ms: number, what: string): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          work,
+          new Promise<T>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${what} did not return within ${ms} ms`)), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
     const CALLS: [string, (origin: string) => Promise<{ status: number }>][] = [
       ["request()", (origin) => exported<RequestFn>("request")(origin, "GET", "/x", "tok")],
@@ -4461,13 +4492,17 @@ describe("3xx handling and opaque origins in verify's fetch helpers and checks (
     ];
 
     for (const [label, call] of CALLS) {
-      it(`${label} on a 307 whose body never ends returns within 2 s with the 307`, async () => {
-        const { origin } = await endless(307);
+      // #245: for request() and callTool() the "returns within 2 s" test also passes without the cancel (the socket-closed test
+      // below is what pins it), so only formPost() keeps it.
+      if (label === "formPost()") {
+        it(`${label} on a 307 whose body never ends returns within 2 s with the 307`, async () => {
+          const { origin } = await endless(307);
 
-        const result = await within(call(origin), 2000, label);
+          const result = await within(call(origin), 2000, label);
 
-        expect(result.status).toBe(307);
-      });
+          expect(result.status).toBe(307);
+        });
+      }
 
       it(`${label} on a 307 whose body never ends: the server sees the response closed within 2 s (the body was cancelled)`, async () => {
         const { origin, closed } = await endless(307);
@@ -4530,6 +4565,234 @@ describe("3xx handling and opaque origins in verify's fetch helpers and checks (
 
       expect(error!.message).toBe("refusing to send to https://evil.example: not https://splitmind.example");
       expect(fetchSpy).toHaveBeenCalledTimes(0);
+    });
+  });
+});
+
+// #223 item 1: an origin-like value that verify echoes (a saved origin, an --origin, a saved target) is masked: userinfo up to
+// its last "@" becomes "***@", and a value with a control character, a space or a non-ASCII character is shown JSON-escaped.
+describe("npm run verify and verify() mask the origins they echo (#223)", () => {
+  const repoRoot = resolve(import.meta.dirname, "..");
+  // A generated test value, not a credential. The ESC byte makes the raw text unsafe to print.
+  const PW = "pw-9f3a1c";
+  const DIRTY_SAVED = `https://u:${PW}@x.example\u001b[31m`;
+  // What a message may show of DIRTY_SAVED: the userinfo is masked, then the ESC makes it a JSON string.
+  const DIRTY_SHOWN = '"https://***@x.example\\u001b[31m"';
+  const ESC = String.fromCharCode(27);
+  const SAVED = "https://saved.example";
+  const OTHER = "https://other.example";
+
+  let dir: string;
+  let checkoutScript: string;
+  let requestLog: string;
+  let recorder: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "splitmind-verify-223-"));
+    mkdirSync(join(dir, "scripts"));
+    for (const file of ["scripts/verify-deployment.ts", "scripts/deploy.ts", "wrangler.template.jsonc"]) copyFileSync(join(repoRoot, file), join(dir, file));
+    checkoutScript = join(dir, "scripts/verify-deployment.ts");
+    requestLog = join(dir, "requests.ndjson");
+    recorder = join(dir, "recorder.mjs");
+    // Replaces fetch with a recorder that answers 500 to everything, so no run can reach a real host.
+    writeFileSync(
+      recorder,
+      [
+        'import { appendFileSync } from "node:fs";',
+        "globalThis.fetch = async (input) => {",
+        "  appendFileSync(process.env.REQUEST_LOG, String(input) + String.fromCharCode(10));",
+        '  return new Response("{}", { status: 500, headers: { "content-type": "application/json" } });',
+        "};",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const save = (origin: string | undefined, lastTargets?: unknown) =>
+    writeFileSync(
+      join(dir, "splitmind.local.json"),
+      JSON.stringify({ workerName: "splitmind", ...(origin === undefined ? {} : { origin }), ...(lastTargets === undefined ? {} : { lastTargets }) }),
+    );
+  const sent = () => (existsSync(requestLog) ? readFileSync(requestLog, "utf8").split("\n").filter(Boolean) : []);
+
+  /** `input` undefined: not interactive. Otherwise the test seam makes verify ask, and the answer is `input`. */
+  async function run(args: string[], input?: string) {
+    const { SPLITMIND_ADMIN_TOKEN: _outer, SPLITMIND_TEST_INTERACTIVE: _interactive, NODE_OPTIONS: _options, ...rest } = process.env;
+    const env: NodeJS.ProcessEnv = {
+      ...rest,
+      SPLITMIND_ADMIN_TOKEN: ADMIN,
+      REQUEST_LOG: requestLog,
+      NODE_OPTIONS: `--import=${recorder}`,
+      ...(input === undefined ? {} : { SPLITMIND_TEST_INTERACTIVE: "1", SPLITMIND_WRANGLER: "/usr/bin/true" }),
+    };
+    const child = spawn(process.execPath, [checkoutScript, ...args], { env, cwd: dir });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    if (input !== undefined) child.stdin.end(input);
+    const status = await new Promise<number | null>((done) => child.on("close", done));
+    return { status, stdout, stderr };
+  }
+
+  /** Nothing of the password, and no raw control character, anywhere in what the run printed. */
+  function expectClean(result: { stdout: string; stderr: string }): void {
+    const all = result.stdout + result.stderr;
+    expect(all).not.toContain(PW);
+    expect(all).not.toContain(ESC);
+  }
+
+  describe("A1: --origin with userinfo", () => {
+    it("exit 2, names https://***@b.example, never the user or the password, and sends nothing", async () => {
+      const result = await run(["--origin", "https://user:pw@b.example"]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain("verify: --origin https://***@b.example: not in canonical form; use https://b.example");
+      expect(result.stderr).not.toContain("user");
+      expect(result.stderr).not.toContain("pw@");
+      expect(sent()).toEqual([]);
+    });
+
+    it("--origin with a password and an ESC byte: JSON-escaped, masked, no raw ESC", async () => {
+      const result = await run(["--origin", DIRTY_SAVED]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(`verify: --origin ${DIRTY_SHOWN}: `);
+      expectClean(result);
+      expect(sent()).toEqual([]);
+    });
+
+    it("--origin with a space is named as a JSON string", async () => {
+      const result = await run(["--origin", "https://b.example x"]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain('verify: --origin "https://b.example x": ');
+    });
+  });
+
+  describe("A2: a saved origin with a password and a raw ESC byte", () => {
+    it("exit 2; stderr has no password, no raw ESC, and the JSON-escaped form with \\u001b", async () => {
+      save(DIRTY_SAVED);
+
+      const result = await run([]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(`verify: the saved origin ${DIRTY_SHOWN}: `);
+      expect(result.stderr).toContain("\\u001b");
+      expectClean(result);
+      expect(sent()).toEqual([]);
+    });
+
+    it("a different --origin: the not-the-saved-origin refusal names the saved origin masked", async () => {
+      save(DIRTY_SAVED);
+
+      const result = await run(["--origin", OTHER]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(
+        `verify: --origin ${OTHER} is not the origin saved by deploy (${DIRTY_SHOWN}); pass --trust-origin to send the admin token there anyway`,
+      );
+      expectClean(result);
+      expect(sent()).toEqual([]);
+    });
+
+    it("a different --origin, interactive: the question names the saved origin masked", async () => {
+      save(DIRTY_SAVED);
+
+      const result = await run(["--origin", OTHER], "n\n");
+
+      expect(result.stdout).toContain(`Send the admin token to ${OTHER}? It is not the origin saved by deploy (${DIRTY_SHOWN}). [y/N] `);
+      expect(result.status).toBe(2);
+      expectClean(result);
+      expect(sent()).toEqual([]);
+    });
+  });
+
+  describe("saved targets are masked one by one", () => {
+    const TARGETS = [`https://t:${PW}@t.example`, "https://ok.example", `https://v:${PW}@w.example\u001b[0m`];
+    const LISTED = '"https://***@w.example\\u001b[0m"';
+    const EXPECTED_LIST = `https://***@t.example, https://ok.example, ${LISTED}`;
+
+    it("the refusal lists each target in its masked form", async () => {
+      save(SAVED, TARGETS);
+
+      const result = await run(["--origin", SAVED]);
+
+      expect(result.status, result.stdout + result.stderr).toBe(2);
+      expect(result.stderr).toContain(
+        `verify: ${SAVED} was not among the last deploy's targets (${EXPECTED_LIST}); pass --origin <another host>, re-run npm run deploy, or pass --trust-origin`,
+      );
+      expectClean(result);
+      expect(sent()).toEqual([]);
+    });
+
+    it("the question lists each target in its masked form", async () => {
+      save(SAVED, TARGETS);
+
+      const result = await run(["--origin", SAVED], "n\n");
+
+      expect(result.stdout).toContain(
+        `Send the admin token to ${SAVED}? The last deploy did not report it as one of its targets (${EXPECTED_LIST}). [y/N] `,
+      );
+      expect(result.status).toBe(2);
+      expectClean(result);
+      expect(sent()).toEqual([]);
+    });
+  });
+
+  describe("controls: a canonical origin prints exactly as before", () => {
+    it("a different canonical --origin: the pinned refusal, unchanged", async () => {
+      save(SAVED);
+
+      const result = await run(["--origin", OTHER]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain(
+        `verify: --origin ${OTHER} is not the origin saved by deploy (${SAVED}); pass --trust-origin to send the admin token there anyway`,
+      );
+    });
+
+    it("a loopback http origin is named as it is", async () => {
+      save(SAVED);
+
+      const result = await run(["--origin", "http://127.0.0.1:8787"]);
+
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain("verify: --origin http://127.0.0.1:8787 is not the origin saved by deploy (https://saved.example); ");
+    });
+  });
+
+  describe("verify() itself", () => {
+    it("refuses an origin with userinfo and an ESC byte without repeating the password or the raw ESC", async () => {
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+      const failure = await verifyDeployment(DIRTY_SAVED, ADMIN).then(
+        () => undefined,
+        (error: unknown) => error as Error,
+      );
+
+      expect(failure, "verify() should have rejected").toBeInstanceOf(Error);
+      expect(failure!.message.startsWith(`refusing to send the admin token to ${DIRTY_SHOWN}: `)).toBe(true);
+      expect(failure!.message).not.toContain(PW);
+      expect(failure!.message).not.toContain(ESC);
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+    });
+
+    it("an origin with a password and a path is named masked, and the hint names the canonical origin only", async () => {
+      vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("fetch must not be called"));
+
+      const failure = await verifyDeployment(`https://user:${PW}@b.example/p?q=1#f`, ADMIN).then(
+        () => undefined,
+        (error: unknown) => error as Error,
+      );
+
+      expect(failure!.message).toBe(
+        "refusing to send the admin token to https://***@b.example/p?q=1#f: not in canonical form; use https://b.example",
+      );
     });
   });
 });
