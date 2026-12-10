@@ -18,9 +18,9 @@
     "slack-manifest": "node scripts/slack-manifest.ts"
   },
   "devDependencies": {
-    "@types/node": "^22.19.0",
-    "oxlint": "^1.94.0",
+    "@types/node": "^22.20.7",
+    "oxlint": "^1.95.0",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   }
 }
